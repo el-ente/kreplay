@@ -2,7 +2,60 @@
 
 Records traffic from a Kafka topic and replays it preserving the original order and the time gaps between messages. Built to benchmark services that consume from a topic and write to an output topic: change the implementation, replay the exact same traffic, and compare numbers.
 
-> Status: design. No application code yet; this document describes the agreed architecture.
+> Status: `record` and `replay` are implemented. `measure` is not built yet.
+
+## Quick start
+
+Requires Java 21. Build a runnable distribution:
+
+```sh
+./gradlew installDist
+alias kreplay=build/install/kreplay/bin/kreplay
+```
+
+Record a topic from its beginning up to its current end, then replay it at real speed:
+
+```sh
+kreplay record -b localhost:9092 -t orders -o orders.krpl.gz
+kreplay inspect orders.krpl.gz
+kreplay replay -b localhost:9092 -i orders.krpl.gz -t orders-replay --report report.json
+```
+
+Capture live traffic for five minutes instead:
+
+```sh
+kreplay record -b localhost:9092 -t orders --from latest --for 5m -o live.krpl.gz
+```
+
+### Commands
+
+| Command | What it does |
+|---|---|
+| `record` | Reads every partition of a topic within a window (`--from earliest\|latest\|<instant>`, `--to now\|<instant>` or `--for <duration>`) and writes the records sorted by timestamp. Large recordings are sorted on disk (`--sort-memory`). |
+| `replay` | Publishes a scenario to a topic on its original timeline, scaled by `--speed`, and reports the lag of every send. |
+| `generate` | Writes a synthetic scenario with a fixed rate and optional bursts, to test precision against a known cadence. |
+| `inspect` | Prints a scenario's source, timestamp type, size, span and peak rates. |
+
+Run `kreplay help <command>` for every option.
+
+### Connecting to any cluster
+
+Kafka settings come from a standard client properties file (`--config client.properties`), single properties (`-X key=value`) and `--bootstrap-servers`, in increasing priority. Anything the Kafka client supports works, including SASL and TLS, with no special code. Keys and values are opaque bytes: nothing is deserialized and no Schema Registry is needed.
+
+### Replay options that matter for precision
+
+- `--warm-up-topic <topic>`: the first sends through a new producer take several milliseconds (class loading and JIT). Sending throwaway messages to a separate topic first keeps that out of the run. Never point it at the target topic.
+- `--dry-run`: runs the scheduler without a broker, to measure what the machine itself can do.
+- `--spread-within-ms`: spreads messages that share a timestamp across that millisecond instead of sending them back to back.
+- `--spin-threshold` (default `200us`): how long before each send the scheduler stops parking and spins.
+- `--partitioning KEY|ORIGINAL` and `--timestamps REPLAY|ORIGINAL`: hash the original key or reuse the original partition number; stamp records with the replay time or keep the recorded timestamp.
+- JVM: the launcher uses generational ZGC. For benchmarks, also fix and pre-touch the heap: `JAVA_OPTS="-Xms2g -Xmx2g -XX:+AlwaysPreTouch"`.
+
+Exit codes: `0` success, `1` error, `2` invalid arguments, `3` some sends failed, `4` nothing recorded or generated.
+
+### Scenario file format
+
+A binary file, gzip-compressed when the name ends in `.gz`: a header (source, timestamp type, creation time), then each record (timestamp, partition, offset, key, value, headers), then a trailer with the record count, so truncated files are detected. Files are written to a temporary name and moved into place only when complete.
 
 ## Architecture
 
@@ -58,3 +111,7 @@ The project targets production quality. All code, comments and docs are in Engli
 - **Logging:** structured logs (SLF4J) with run summaries and clear error messages.
 - **Error handling:** fail fast on invalid config, retry transient broker errors, report send failures instead of dropping them silently, and shut down cleanly.
 - **CI:** GitHub Actions builds, runs the tests and checks formatting on every push and pull request.
+
+## Benchmarks
+
+`bench/` holds the precision benchmark: `bench/run-benchmarks.sh` replays synthetic scenarios at 1k, 10k and 100k msg/s plus a bursty one, each as a dry run and against Kafka, and `bench/summarize.py` turns the reports into a table. `bench` also contains `binance-feed`, which pipes public Binance trade streams into a topic so real, bursty traffic can be recorded and replayed. The `Benchmark` workflow runs all of it on a GitHub-hosted runner. Results so far are in [docs/benchmarks.md](docs/benchmarks.md).

@@ -1,0 +1,93 @@
+package io.kreplay.cli;
+
+import io.kreplay.record.EndPosition;
+import io.kreplay.record.Recorder;
+import io.kreplay.record.StartPosition;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.concurrent.Callable;
+import picocli.CommandLine.ArgGroup;
+import picocli.CommandLine.Command;
+import picocli.CommandLine.Mixin;
+import picocli.CommandLine.Option;
+
+@Command(
+    name = "record",
+    description = "Read a topic within a window and write it, sorted by timestamp, to a scenario.")
+public final class RecordCommand implements Callable<Integer> {
+  @Mixin KafkaOptions kafka;
+
+  @Option(
+      names = {"-t", "--topic"},
+      required = true,
+      description = "Source topic.")
+  String topic;
+
+  @Option(
+      names = {"-o", "--output"},
+      required = true,
+      paramLabel = "FILE",
+      description = "Scenario file to write. A name ending in .gz is compressed.")
+  Path output;
+
+  @Option(
+      names = "--from",
+      defaultValue = "earliest",
+      description = "earliest, latest or an ISO-8601 instant. Default: ${DEFAULT-VALUE}.")
+  String from;
+
+  @ArgGroup(exclusive = true)
+  EndGroup endGroup = new EndGroup();
+
+  static final class EndGroup {
+    @Option(
+        names = "--to",
+        description = "now (end of each partition when recording starts) or an ISO-8601 instant.")
+    String to;
+
+    @Option(
+        names = "--for",
+        converter = DurationConverter.class,
+        description = "Record for this long from now, e.g. 5m. Combine with --from latest.")
+    Duration duration;
+  }
+
+  @Option(names = "--max-messages", description = "Stop after this many messages.")
+  Long maxMessages;
+
+  @Option(
+      names = "--sort-memory",
+      defaultValue = "256m",
+      converter = SizeConverter.class,
+      description = "Memory for sorting before spilling to disk. Default: ${DEFAULT-VALUE}.")
+  long sortMemory;
+
+  @Option(
+      names = "--temp-dir",
+      description = "Directory for sort spill files. Default: the system temp directory.")
+  Path tempDir;
+
+  @Override
+  public Integer call() throws Exception {
+    EndPosition end;
+    if (endGroup.duration != null) {
+      end = new EndPosition.At(Instant.now().plus(endGroup.duration));
+    } else {
+      end = EndPosition.parse(endGroup.to == null ? "now" : endGroup.to);
+    }
+    Recorder recorder =
+        new Recorder(
+            kafka.toProperties(),
+            topic,
+            StartPosition.parse(from),
+            end,
+            maxMessages == null ? Long.MAX_VALUE : maxMessages,
+            sortMemory,
+            tempDir == null ? Path.of(System.getProperty("java.io.tmpdir")) : tempDir);
+    try (GracefulShutdown shutdown = new GracefulShutdown(recorder::requestStop)) {
+      Recorder.Result result = recorder.record(output);
+      return result.messages() == 0 ? ExitCodes.EMPTY : ExitCodes.OK;
+    }
+  }
+}

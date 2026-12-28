@@ -1,0 +1,27 @@
+[versions]
+kafka = "4.1.1"
+picocli = "4.7.7"
+slf4j = "2.0.17"
+logback = "1.5.20"
+hdrhistogram = "2.2.2"
+junit = "5.13.4"
+assertj = "3.27.6"
+testcontainers = "2.0.5"
+spotless = "7.2.1"
+googleJavaFormat = "1.28.0"
+
+[libraries]
+kafka-clients = { module = "org.apache.kafka:kafka-clients", version.ref = "kafka" }
+picocli = { module = "info.picocli:picocli", version.ref = "picocli" }
+slf4j-api = { module = "org.slf4j:slf4j-api", version.ref = "slf4j" }
+logback-classic = { module = "ch.qos.logback:logback-classic", version.ref = "logback" }
+hdrhistogram = { module = "org.hdrhistogram:HdrHistogram", version.ref = "hdrhistogram" }
+junit-bom = { module = "org.junit:junit-bom", version.ref = "junit" }
+junit-jupiter = { module = "org.junit.jupiter:junit-jupiter" }
+junit-platform-launcher = { module = "org.junit.platform:junit-platform-launcher" }
+assertj = { module = "org.assertj:assertj-core", version.ref = "assertj" }
+testcontainers-kafka = { module = "org.testcontainers:testcontainers-kafka", version.ref = "testcontainers" }
+testcontainers-junit = { module = "org.testcontainers:testcontainers-junit-jupiter", version.ref = "testcontainers" }
+
+[plugins]
+spotless = { id = "com.diffplug.spotless", version.ref = "spotless" }

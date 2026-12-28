@@ -1,0 +1,147 @@
+package io.kreplay.replay;
+
+import java.time.Duration;
+import java.util.Locale;
+
+/**
+ * Outcome of a replay run.
+ *
+ * @param scenario description of the replayed scenario (its source)
+ * @param speed the speed factor used
+ * @param messages records handed to the sender
+ * @param failures records that could not be delivered
+ * @param scenarioSpan time between the first and last record timestamps, divided by speed
+ * @param elapsed wall time from the scheduled start to the last send
+ * @param lag how late each send was issued relative to its scheduled time
+ * @param sendCall how long each call into the sender took
+ * @param starvations times the scheduler had to wait for the file reader
+ * @param stopped whether the run was interrupted before the end of the scenario
+ */
+public record ReplayReport(
+    String scenario,
+    double speed,
+    long messages,
+    long failures,
+    Duration scenarioSpan,
+    Duration elapsed,
+    LatencyStats.Summary lag,
+    LatencyStats.Summary sendCall,
+    long starvations,
+    boolean stopped) {
+
+  public double messagesPerSecond() {
+    double seconds = elapsed.toNanos() / 1e9;
+    return seconds <= 0 ? 0 : messages / seconds;
+  }
+
+  /** A multi-line human-readable summary. */
+  public String toText() {
+    return String.format(
+        Locale.ROOT,
+        """
+        Replay summary
+          scenario      %s (speed x%s)
+          messages      %d sent, %d failed%s
+          duration      %.3f s scheduled, %.3f s actual, %.0f msg/s
+          lag (us)      p50 %.1f  p90 %.1f  p99 %.1f  p99.9 %.1f  max %.1f  mean %.1f
+          lag <= 1 ms   %.3f %%
+          send call (us) p50 %.1f  p99 %.1f  p99.9 %.1f  max %.1f
+          starvations   %d""",
+        scenario,
+        trim(speed),
+        messages,
+        failures,
+        stopped ? " (stopped early)" : "",
+        scenarioSpan.toNanos() / 1e9,
+        elapsed.toNanos() / 1e9,
+        messagesPerSecond(),
+        lag.p50Micros(),
+        lag.p90Micros(),
+        lag.p99Micros(),
+        lag.p999Micros(),
+        lag.maxMicros(),
+        lag.meanMicros(),
+        lag.withinOneMsPercent(),
+        sendCall.p50Micros(),
+        sendCall.p99Micros(),
+        sendCall.p999Micros(),
+        sendCall.maxMicros(),
+        starvations);
+  }
+
+  /** A JSON object with every field, for scripts and CI. */
+  public String toJson() {
+    return String.format(
+        Locale.ROOT,
+        """
+        {
+          "scenario": %s,
+          "speed": %s,
+          "messages": %d,
+          "failures": %d,
+          "scenarioSpanSeconds": %.6f,
+          "elapsedSeconds": %.6f,
+          "messagesPerSecond": %.1f,
+          "lagMicros": %s,
+          "sendCallMicros": %s,
+          "starvations": %d,
+          "stopped": %s,
+          "environment": {"javaVersion": %s, "availableProcessors": %d, "os": %s}
+        }
+        """,
+        quote(scenario),
+        trim(speed),
+        messages,
+        failures,
+        scenarioSpan.toNanos() / 1e9,
+        elapsed.toNanos() / 1e9,
+        messagesPerSecond(),
+        json(lag),
+        json(sendCall),
+        starvations,
+        stopped,
+        quote(System.getProperty("java.version")),
+        Runtime.getRuntime().availableProcessors(),
+        quote(System.getProperty("os.name") + " " + System.getProperty("os.arch")));
+  }
+
+  private static String json(LatencyStats.Summary s) {
+    return String.format(
+        Locale.ROOT,
+        "{\"count\": %d, \"mean\": %.2f, \"p50\": %.2f, \"p90\": %.2f, \"p99\": %.2f,"
+            + " \"p999\": %.2f, \"max\": %.2f, \"withinOneMsPercent\": %.4f}",
+        s.count(),
+        s.meanMicros(),
+        s.p50Micros(),
+        s.p90Micros(),
+        s.p99Micros(),
+        s.p999Micros(),
+        s.maxMicros(),
+        s.withinOneMsPercent());
+  }
+
+  private static String trim(double value) {
+    return value == Math.rint(value) ? Long.toString((long) value) : Double.toString(value);
+  }
+
+  static String quote(String value) {
+    StringBuilder sb = new StringBuilder(value.length() + 2).append('"');
+    for (char c : value.toCharArray()) {
+      switch (c) {
+        case '"' -> sb.append("\\\"");
+        case '\\' -> sb.append("\\\\");
+        case '\n' -> sb.append("\\n");
+        case '\r' -> sb.append("\\r");
+        case '\t' -> sb.append("\\t");
+        default -> {
+          if (c < 0x20) {
+            sb.append(String.format(Locale.ROOT, "\\u%04x", (int) c));
+          } else {
+            sb.append(c);
+          }
+        }
+      }
+    }
+    return sb.append('"').toString();
+  }
+}

@@ -1,0 +1,202 @@
+package io.kreplay.kafka;
+
+import io.kreplay.replay.RecordSender;
+import io.kreplay.scenario.ScenarioRecord;
+import java.nio.ByteBuffer;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.temporal.ChronoUnit;
+import java.util.List;
+import java.util.Objects;
+import java.util.Properties;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.LockSupport;
+import org.apache.kafka.clients.producer.Callback;
+import org.apache.kafka.clients.producer.KafkaProducer;
+import org.apache.kafka.clients.producer.ProducerConfig;
+import org.apache.kafka.clients.producer.ProducerRecord;
+import org.apache.kafka.clients.producer.RecordMetadata;
+import org.apache.kafka.common.PartitionInfo;
+import org.apache.kafka.common.header.internals.RecordHeaders;
+import org.apache.kafka.common.serialization.ByteArraySerializer;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+/** Publishes replayed records to a Kafka topic with an asynchronous producer. */
+public final class KafkaRecordSender implements RecordSender {
+  /** Header marking warm-up messages, so consumers of the warm-up topic can tell them apart. */
+  public static final String WARM_UP_HEADER = "kreplay-warm-up";
+
+  /** Header carrying the send time, in epoch microseconds, as an 8-byte big-endian long. */
+  public static final String SEND_TIME_HEADER = "kreplay-send-time-us";
+
+  private static final Logger log = LoggerFactory.getLogger(KafkaRecordSender.class);
+  private static final int MAX_LOGGED_FAILURES = 10;
+  private static final long WARM_UP_PAUSE_NANOS = 50_000;
+
+  /** How the target partition is chosen. */
+  public enum Partitioning {
+    /** Let the producer's partitioner hash the original key. */
+    KEY,
+    /** Send to the same partition number the record was recorded from. */
+    ORIGINAL
+  }
+
+  /** Which timestamp the replayed record carries. */
+  public enum TimestampMode {
+    /** The producer stamps the record with the replay time. */
+    REPLAY,
+    /** The record keeps its recorded timestamp. */
+    ORIGINAL
+  }
+
+  private final KafkaProducer<byte[], byte[]> producer;
+  private final String topic;
+  private final Partitioning partitioning;
+  private final TimestampMode timestampMode;
+  private final boolean sendTimeHeader;
+  private final String warmUpTopic;
+  private final int warmUpMessages;
+  private final AtomicLong failures = new AtomicLong();
+  private final Callback callback = this::onCompletion;
+  private int partitionCount = -1;
+  private long epochMicrosAtBase;
+  private long nanoBase;
+
+  public KafkaRecordSender(
+      Properties producerProperties,
+      String topic,
+      Partitioning partitioning,
+      TimestampMode timestampMode,
+      boolean sendTimeHeader,
+      String warmUpTopic,
+      int warmUpMessages) {
+    if (warmUpMessages < 0) {
+      throw new IllegalArgumentException("warmUpMessages must not be negative");
+    }
+    this.warmUpTopic = warmUpTopic;
+    this.warmUpMessages = warmUpMessages;
+    this.topic = Objects.requireNonNull(topic, "topic");
+    this.partitioning = Objects.requireNonNull(partitioning, "partitioning");
+    this.timestampMode = Objects.requireNonNull(timestampMode, "timestampMode");
+    this.sendTimeHeader = sendTimeHeader;
+    this.producer = new KafkaProducer<>(withDefaults(producerProperties));
+  }
+
+  /**
+   * Applies replay-friendly defaults that the user did not set: no batching delay, so the producer
+   * never holds a record back waiting for a batch to fill.
+   */
+  static Properties withDefaults(Properties userProperties) {
+    Properties props = new Properties();
+    props.put(ProducerConfig.LINGER_MS_CONFIG, "0");
+    props.put(ProducerConfig.CLIENT_ID_CONFIG, "kreplay-replay");
+    props.putAll(userProperties);
+    props.put(ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG, ByteArraySerializer.class.getName());
+    props.put(ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG, ByteArraySerializer.class.getName());
+    return props;
+  }
+
+  @Override
+  public void prepare() {
+    List<PartitionInfo> partitions = producer.partitionsFor(topic);
+    if (partitions == null || partitions.isEmpty()) {
+      throw new IllegalStateException("Topic " + topic + " has no partitions");
+    }
+    partitionCount = partitions.size();
+    log.info("Target topic {} has {} partitions", topic, partitionCount);
+    warmUp();
+    Instant now = Instant.now();
+    nanoBase = System.nanoTime();
+    epochMicrosAtBase = ChronoUnit.MICROS.between(Instant.EPOCH, now);
+  }
+
+  /**
+   * The first sends through a fresh producer are slow (class loading, JIT, buffer allocation),
+   * which would show up as lag at the start of the run. Sending throwaway messages to a separate
+   * topic first moves that cost out of the timed run.
+   */
+  private void warmUp() {
+    if (warmUpTopic == null || warmUpMessages == 0) {
+      return;
+    }
+    log.info("Sending {} warm-up messages to {}", warmUpMessages, warmUpTopic);
+    RecordHeaders headers = new RecordHeaders();
+    headers.add(WARM_UP_HEADER, new byte[] {1});
+    byte[] value = new byte[64];
+    AtomicLong warmUpFailures = new AtomicLong();
+    for (int i = 0; i < warmUpMessages; i++) {
+      producer.send(
+          new ProducerRecord<>(warmUpTopic, null, null, null, value, headers),
+          (metadata, exception) -> {
+            if (exception != null && warmUpFailures.getAndIncrement() == 0) {
+              log.warn("Warm-up send to {} failed: {}", warmUpTopic, exception.toString());
+            }
+          });
+      LockSupport.parkNanos(WARM_UP_PAUSE_NANOS);
+    }
+    producer.flush();
+  }
+
+  @Override
+  public void send(ScenarioRecord record, long sendNanos) {
+    Integer partition = null;
+    if (partitioning == Partitioning.ORIGINAL) {
+      if (record.partition() >= partitionCount) {
+        recordFailure(
+            new IllegalStateException(
+                "Recorded partition "
+                    + record.partition()
+                    + " does not exist in "
+                    + topic
+                    + " ("
+                    + partitionCount
+                    + " partitions)"));
+        return;
+      }
+      partition = record.partition();
+    }
+    RecordHeaders headers = new RecordHeaders();
+    for (ScenarioRecord.Header header : record.headers()) {
+      headers.add(header.key(), header.value());
+    }
+    if (sendTimeHeader) {
+      long epochMicros = epochMicrosAtBase + (sendNanos - nanoBase) / 1_000;
+      headers.add(SEND_TIME_HEADER, ByteBuffer.allocate(Long.BYTES).putLong(epochMicros).array());
+    }
+    Long timestamp = timestampMode == TimestampMode.ORIGINAL ? record.timestamp() : null;
+    producer.send(
+        new ProducerRecord<>(topic, partition, timestamp, record.key(), record.value(), headers),
+        callback);
+  }
+
+  private void onCompletion(RecordMetadata metadata, Exception exception) {
+    if (exception != null) {
+      recordFailure(exception);
+    }
+  }
+
+  private void recordFailure(Exception exception) {
+    long n = failures.incrementAndGet();
+    if (n <= MAX_LOGGED_FAILURES) {
+      log.error("Send to {} failed: {}", topic, exception.toString());
+    } else if (n == MAX_LOGGED_FAILURES + 1) {
+      log.error("Further send failures are counted but not logged");
+    }
+  }
+
+  @Override
+  public void flush() {
+    producer.flush();
+  }
+
+  @Override
+  public long failures() {
+    return failures.get();
+  }
+
+  @Override
+  public void close() {
+    producer.close(Duration.ofSeconds(30));
+  }
+}
