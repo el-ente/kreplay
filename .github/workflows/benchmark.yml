@@ -28,12 +28,12 @@ jobs:
       CAPTURE: ${{ inputs.capture || 'PT3M' }}
       BENCH_DURATION: ${{ inputs.duration || '30s' }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "21"
-      - uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@v5
       - name: Build
         run: ./gradlew installDist :bench:installDist
 
@@ -93,9 +93,11 @@ jobs:
               echo '```'
             fi
           } >> "$GITHUB_STEP_SUMMARY"
-          cat results/binance.inspect.txt 2>/dev/null || true
+          if [[ -f results/binance.inspect.txt ]]; then
+            echo "::notice title=Binance scenario::$(tr -s ' \n' ' ' < results/binance.inspect.txt)"
+          fi
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         if: always()
         with:
           name: benchmark-results

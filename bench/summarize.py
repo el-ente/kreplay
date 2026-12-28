@@ -25,14 +25,18 @@ def main() -> int:
     order = {"steady-1k": 0, "steady-10k": 1, "steady-100k": 2, "bursty": 3}
     rows.sort(key=lambda row: (order.get(row[0], 9), row[0], row[1] != "dry-run"))
 
-    print("| Scenario | Mode | Messages | Rate (msg/s) | Lag p50 | p99 | p99.9 | Max | Within 1 ms | Failures |")
-    print("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|")
+    print(
+        "| Scenario | Mode | Messages | Rate (msg/s) | Lag p50 | p99 | p99.9 | Max "
+        "| Within 1 ms | Send call p99.9 | Failures |"
+    )
+    print("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
     for name, mode, r in rows:
         lag = r["lagMicros"]
         print(
             f"| {name} | {mode} | {r['messages']} | {r['messagesPerSecond']:.0f} "
             f"| {fmt(lag['p50'])} | {fmt(lag['p99'])} | {fmt(lag['p999'])} | {fmt(lag['max'])} "
-            f"| {lag['withinOneMsPercent']:.3f} % | {r['failures']} |"
+            f"| {lag['withinOneMsPercent']:.3f} % | {fmt(r['sendCallMicros']['p999'])} "
+            f"| {r['failures']} |"
         )
     if rows:
         env = rows[0][2]["environment"]
@@ -48,7 +52,7 @@ def main() -> int:
                 f"::notice title=kreplay {name} {mode}::messages={r['messages']} "
                 f"rate={r['messagesPerSecond']:.0f} p50={lag['p50']}us p99={lag['p99']}us "
                 f"p999={lag['p999']}us max={lag['max']}us within1ms={lag['withinOneMsPercent']:.3f}% "
-                f"failures={r['failures']}",
+                f"sendCallP999={r['sendCallMicros']['p999']}us failures={r['failures']}",
                 file=sys.stderr,
             )
     return 0
