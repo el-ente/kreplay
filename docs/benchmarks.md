@@ -49,6 +49,45 @@ The previous run on the same kind of runner (52334857766) gave similar dry runs 
 
 Lag is how late each send started versus its schedule. Java 21.0.13.1, 4 CPUs, Linux amd64.
 
+## Long runs (1 hour), run 52347404447
+
+Each run went on its own GitHub-hosted runner (4 vCPUs), with lag summarized every 5 minutes (`--report-interval 5m`) to check whether precision drifts.
+
+- **Synthetic:** 34,560,000 messages in one hour, about 9,600 msg/s on average (8k msg/s with 500 ms bursts at 40k msg/s every 10 s), replayed as a dry run and to Kafka.
+- **Binance:** one hour of trades and best bid/ask updates (`@trade` and `@bookTicker`) for 30 USDT pairs: 1,261,476 messages, **351 msg/s on average, 3,390 in the busiest second and 206 in the busiest millisecond**, replayed to Kafka at 1x.
+
+| Run | Messages | Lag p50 | p99 | p99.9 | Max | Within 1 ms | Failures |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Synthetic, dry run | 34,560,000 | 1.0 µs | 7.7 µs | 138 µs | 4.97 ms | 99.979 % | 0 |
+| Synthetic, Kafka | 34,560,000 | 17.2 µs | 115 µs | 1.47 ms | 23.87 ms | 99.857 % | 0 |
+| Binance, Kafka | 1,261,476 | 12.7 µs | 113 µs | 448 µs | 4.83 ms | 99.965 % | 0 |
+
+Lag p99 per 5-minute window, in µs:
+
+| Run | 0 | 5 | 10 | 15 | 20 | 25 | 30 | 35 | 40 | 45 | 50 | 55 min |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Synthetic, dry run | 8 | 9 | 7 | 6 | 7 | 8 | 7 | 8 | 8 | 8 | 7 | 8 |
+| Synthetic, Kafka | 560 | 120 | 94 | 113 | 103 | 101 | 93 | 92 | 93 | 87 | 107 | 112 |
+| Binance, Kafka | 227 | 109 | 94 | 103 | 85 | 115 | 120 | 95 | 86 | 120 | 84 | 115 |
+
+Worst single send per window, in ms: synthetic to Kafka 23.9 in the first window and 3.5 to 7.0 after it; Binance 1.9 to 4.8; dry run 2.9 to 5.0.
+
+Garbage collection (generational ZGC, 2 GB heap):
+
+| Run | Pauses | Longest pause | Total paused | Concurrent cycles | Concurrent time |
+|---|---:|---:|---:|---:|---:|
+| Synthetic, dry run | 150 | ≤ 1 ms | 4 ms | 30 | 1.9 s |
+| Synthetic, Kafka | 2,890 | ≤ 1 ms | 22 ms | 578 | 56.2 s |
+| Binance, Kafka | 195 | ≤ 1 ms | 1 ms | 39 | 2.9 s |
+
+The JVM reports GC durations in whole milliseconds, so "≤ 1 ms" means under the reporting resolution.
+
+What the long runs show:
+
+- **No degradation over an hour.** After the first five minutes, p99 per window stays flat between 84 and 120 µs with Kafka and between 6 and 9 µs in the dry run. The first window is worse (560 and 227 µs) while the JIT and the producer settle, and holds the run's worst send (23.9 ms).
+- **GC pauses are not the problem.** ZGC paused 2,890 times in the busiest run for 22 ms in total, never more than 1 ms at a time. Its concurrent work (56 s of collector threads over the hour, driven by the Kafka producer's allocations) does compete for the 4 CPUs and is a likely contributor to the millisecond-level tail, together with the broker on the same machine.
+- **Real Binance traffic averaged 351 msg/s**, not above 1k msg/s, but it peaked at 3,390 msg/s and 206 messages in one millisecond. The synthetic run covers sustained load at about 9,600 msg/s.
+
 ## Reading the numbers
 
 - **The scheduler holds the cadence.** In dry runs, p99 stays under about 65 µs at every rate on both machines, and 99.9 % or more of sends start within 1 ms. The rare 1 to 3 ms outliers appear even with nothing else running, so they come from the shared virtual machine pausing the thread, not from the code. A language without a garbage collector would see the same pauses.
