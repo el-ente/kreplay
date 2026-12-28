@@ -78,7 +78,13 @@ jobs:
   binance:
     name: Binance
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 200
+    env:
+      # Trades plus best bid/ask updates for 30 liquid pairs: well above 1k msg/s on average, with
+      # bursts when prices move.
+      SYMBOLS: >-
+        btc eth sol bnb xrp doge ada avax link trx dot ltc bch near apt arb op sui pepe shib uni
+        atom fil etc icp ton wif fet inj aave
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-java@v5
@@ -88,25 +94,31 @@ jobs:
       - uses: gradle/actions/setup-gradle@v5
       - name: Build
         run: ./gradlew installDist :bench:installDist
+      - name: Prepare scratch space
+        run: |
+          df -h / /mnt || true
+          sudo mkdir -p /mnt/kreplay && sudo chown "$USER" /mnt/kreplay
       - name: Start Kafka
-        run: bench/start-kafka.sh binance-trades:3
-      - name: Capture Binance trades into Kafka
+        run: bench/start-kafka.sh binance-trades:6
+      - name: Capture Binance trades and book tickers into Kafka
         run: |
           capture="PT$(echo "$DURATION" | tr '[:lower:]' '[:upper:]')"
+          streams=$(for s in $SYMBOLS; do printf '%susdt@trade,%susdt@bookTicker,' "$s" "$s"; done)
           bench/build/install/binance-feed/bin/binance-feed \
-            -b localhost:9092 -t binance-trades --duration "$capture" \
+            -b localhost:9092 -t binance-trades --duration "$capture" --streams "${streams%,}" \
             --url wss://data-stream.binance.vision/stream \
             --url wss://stream.binance.us:9443/stream
       - name: Record and inspect
         run: |
           mkdir -p results
-          "$KREPLAY" record -b localhost:9092 -t binance-trades -o results/binance-long.krpl.gz \
-            --from earliest --to now
-          "$KREPLAY" inspect results/binance-long.krpl.gz | tee results/binance-long.inspect.txt
+          "$KREPLAY" record -b localhost:9092 -t binance-trades -o /mnt/kreplay/binance-long.krpl.gz \
+            --from earliest --to now --temp-dir /mnt/kreplay
+          ls -lh /mnt/kreplay/binance-long.krpl.gz
+          "$KREPLAY" inspect /mnt/kreplay/binance-long.krpl.gz | tee results/binance-long.inspect.txt
           echo "::notice title=Binance long scenario::$(tr -s ' \n' ' ' < results/binance-long.inspect.txt)"
       - name: Replay
         run: |
-          "$KREPLAY" replay -b localhost:9092 -i results/binance-long.krpl.gz -t bench-out \
+          "$KREPLAY" replay -b localhost:9092 -i /mnt/kreplay/binance-long.krpl.gz -t bench-out \
             --warm-up-topic kreplay-warmup --report-interval "$INTERVAL" \
             --report results/binance-long.kafka.json
       - name: Summarize
