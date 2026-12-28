@@ -13,24 +13,26 @@ Scenarios (`bench/run-benchmarks.sh`): 30 s each at 1k, 10k and 100k msg/s, and 
 
 The `Benchmark` workflow pipes the public Binance trade streams for BTC, ETH, SOL, BNB, XRP and DOGE against USDT into a local topic for 3 minutes (`bench/binance-feed`), records it with `kreplay record`, and replays it at speed 1. The Binance endpoints are not reachable from the environment where the code was written, so this only runs on the GitHub-hosted runner.
 
-First capture (2026-12-28): 13,699 messages in 3 minutes, about 77 msg/s on average, with bursts when prices move.
+Captures on 2026-12-28: 13,699 and 12,712 messages in 3 minutes (about 72 to 77 msg/s on average), with bursts when prices move.
 
 ## Results
 
-### GitHub-hosted runner (ubuntu-latest, 4 vCPUs, Java 21), run 52334857766
+### GitHub-hosted runner (ubuntu-latest, 4 vCPUs, Java 21), run 52337964541
 
-| Scenario | Mode | Messages | Rate (msg/s) | Lag p50 | p99 | p99.9 | Max | Within 1 ms | Failures |
-|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| steady-1k | dry-run | 30000 | 1000 | 0.1 µs | 0.2 µs | 287.2 µs | 2.32 ms | 99.960 % | 0 |
-| steady-1k | kafka | 30000 | 1000 | 0.1 µs | 1.15 ms | 2.34 ms | 12.56 ms | 98.963 % | 0 |
-| steady-10k | dry-run | 300000 | 10000 | 1.0 µs | 6.6 µs | 168.3 µs | 2.97 ms | 99.980 % | 0 |
-| steady-10k | kafka | 300000 | 10000 | 18.1 µs | 798.7 µs | 2.69 ms | 15.73 ms | 99.313 % | 0 |
-| steady-100k | dry-run | 3000000 | 100003 | 7.2 µs | 34.6 µs | 238.9 µs | 1.68 ms | 99.983 % | 0 |
-| steady-100k | kafka | 3000000 | 100003 | 71.6 µs | 7.64 ms | 31.93 ms | 53.54 ms | 96.859 % | 0 |
-| bursty | dry-run | 204000 | 6800 | 3.0 µs | 41.1 µs | 366.1 µs | 1.96 ms | 99.975 % | 0 |
-| bursty | kafka | 204000 | 6800 | 37.3 µs | 8.65 ms | 11.71 ms | 14.07 ms | 96.852 % | 0 |
-| binance | dry-run | 13699 | 77 | 4.2 µs | 33.9 µs | 91.7 µs | 341.5 µs | 100.000 % | 0 |
-| binance | kafka | 13699 | 77 | 50.3 µs | 636.9 µs | 1.85 ms | 1.95 ms | 99.584 % | 0 |
+| Scenario | Mode | Messages | Rate (msg/s) | Lag p50 | p99 | p99.9 | Max | Within 1 ms | Send call p99.9 | Failures |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| steady-1k | dry-run | 30000 | 1000 | 0.1 µs | 0.2 µs | 432.4 µs | 1.48 ms | 99.970 % | 10.4 µs | 0 |
+| steady-1k | kafka | 30000 | 1000 | 0.1 µs | 881.7 µs | 2.89 ms | 15.91 ms | 99.447 % | 1.88 ms | 0 |
+| steady-10k | dry-run | 300000 | 10000 | 0.7 µs | 4.8 µs | 163.1 µs | 2.39 ms | 99.980 % | 0.4 µs | 0 |
+| steady-10k | kafka | 300000 | 10000 | 12.4 µs | 385.5 µs | 3.01 ms | 22.84 ms | 99.507 % | 194.9 µs | 0 |
+| steady-100k | dry-run | 3000000 | 100003 | 5.1 µs | 29.7 µs | 352.0 µs | 3.47 ms | 99.960 % | 0.2 µs | 0 |
+| steady-100k | kafka | 3000000 | 100003 | 50.5 µs | 1.86 ms | 21.59 ms | 31.69 ms | 98.035 % | 20.7 µs | 0 |
+| bursty | dry-run | 204000 | 6800 | 2.3 µs | 35.1 µs | 217.9 µs | 1.46 ms | 99.972 % | 0.4 µs | 0 |
+| bursty | kafka | 204000 | 6800 | 29.3 µs | 1.33 ms | 3.04 ms | 29.34 ms | 98.144 % | 215.3 µs | 0 |
+| binance | dry-run | 12712 | 72 | 4.1 µs | 52.4 µs | 193.7 µs | 212.7 µs | 100.000 % | 14.5 µs | 0 |
+| binance | kafka | 12712 | 72 | 36.8 µs | 329.0 µs | 1.74 ms | 3.11 ms | 99.733 % | 311.3 µs | 0 |
+
+The previous run on the same kind of runner (52334857766) gave similar dry runs but a noisier Kafka tail, for example p99 7.6 ms at 100k msg/s and 8.7 ms in the bursty scenario. Shared runners vary a lot from run to run.
 
 ### Cloud container (4 vCPUs, 15 GB, Java 21.0.13)
 
@@ -49,9 +51,9 @@ Lag is how late each send started versus its schedule. Java 21.0.13.1, 4 CPUs, L
 
 ## Reading the numbers
 
-- **The scheduler holds the cadence.** In dry runs, p99 stays under about 50 µs at every rate on both machines and 99.95 % or more of sends start within 1 ms. The rare 1 to 3 ms outliers appear even with nothing else to do, so they come from the shared virtual machine pausing the thread, not from the code. A language without a garbage collector would see the same pauses.
-- **The broker on the same small machine is what hurts.** With Kafka in Docker on the same 4 vCPUs, the runner's tail grows to 1 to 8 ms at p99 under load (100k msg/s and bursts), while the container's stays under 0.3 ms. The send call itself stays in microseconds, so the cause is CPU contention between the scheduler, the producer's network thread and the broker, not the Java client.
-- **Real traffic is easy.** The Binance recording (about 77 msg/s with bursts) replays with p99 0.64 ms and 99.6 % within 1 ms even on the busier runner.
+- **The scheduler holds the cadence.** In dry runs, p99 stays under about 65 µs at every rate on both machines, and 99.95 % or more of sends start within 1 ms. The rare 1 to 3 ms outliers appear even with nothing else running, so they come from the shared virtual machine pausing the thread, not from the code. A language without a garbage collector would see the same pauses.
+- **The broker on the same small machine is what hurts.** With Kafka in Docker on the same 4 vCPUs, the runner's p99 rises to 0.4 to 1.9 ms and its p99.9 to 2 to 22 ms, while the container's p99 stays under 0.3 ms. On the runner the lag tail is much larger than the time spent inside the send call, which means the scheduler thread is mostly waiting for a CPU, shared with the producer's network thread and the broker. That is contention on this machine, not a limit of Java or the Kafka client.
+- **Real traffic is easy.** The Binance recordings (about 75 msg/s with bursts) replay with p99 between 0.33 and 0.64 ms and 99.6 % or more within 1 ms, even on the runner.
 - **Next step for meaningful numbers:** run the broker on its own host, or replay from the MacBook against the real cluster, and compare dry-run with Kafka there. Kafka's millisecond timestamps remain the limit on how finely the original cadence is known.
 
 To run it yourself: start Kafka, create topics `bench-out` and `kreplay-warmup`, build with `./gradlew installDist`, then run `bench/run-benchmarks.sh localhost:9092 results` and `bench/summarize.py results`.
