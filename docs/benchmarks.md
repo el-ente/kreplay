@@ -88,6 +88,29 @@ What the long runs show:
 - **GC pauses are not the problem.** ZGC paused 2,890 times in the busiest run for 22 ms in total, never more than 1 ms at a time. Its concurrent work (56 s of collector threads over the hour, driven by the Kafka producer's allocations) does compete for the 4 CPUs and is a likely contributor to the millisecond-level tail, together with the broker on the same machine.
 - **Real Binance traffic averaged 351 msg/s**, not above 1k msg/s, but it peaked at 3,390 msg/s and 206 messages in one millisecond. The synthetic run covers sustained load at about 9,600 msg/s.
 
+## Binance at 3x: lag, acknowledgement and arrival cadence, run 52376161233
+
+One hour of `@trade` and `@bookTicker` updates for 30 USDT pairs, captured on a GitHub-hosted runner: 2,087,440 messages, 580 msg/s on average, 5,383 in the busiest second and 537 in the busiest millisecond. Replayed at `--speed 3` to Kafka on the same runner: about 1,740 msg/s on average for 20 minutes, with peaks around 16,000 msg/s. The target topic used `LogAppendTime`, so each record's timestamp is when the broker wrote it.
+
+Three measurements, each answering a different question:
+
+| Metric | What it measures | p50 | p99 | p99.9 | Max | Within 1 ms |
+|---|---|---:|---:|---:|---:|---:|
+| Lag | How late kreplay handed each record to the producer | 8.8 µs | 325 µs | 1.23 ms | 5.82 ms | 99.867 % |
+| Ack | From the send to the broker's acknowledgement | 176 µs | 2.41 ms | 6.56 ms | 99.4 ms | |
+| Arrival jitter | Broker append time minus schedule, distance from the median | 333 µs | 2.00 ms | 6.34 ms | 97.4 ms | 97.010 % |
+| Arrival interval error | How much each gap between consecutive records was stretched or shrunk at the broker | 0 µs | 667 µs | 1.33 ms | 97.4 ms | 99.838 % |
+
+The median arrival delay was 52 µs. Broker timestamps have millisecond resolution, so arrival values are only accurate to about ±0.5 ms, and p50 values of 0 or 333 µs mostly reflect that rounding.
+
+Per 5-minute window, lag p99 was 414, 327, 289 and 291 µs and ack p99 was 2.94, 2.25, 2.20 and 2.20 ms: no degradation. ZGC paused 310 times for 5 ms in total, never more than 1 ms at a time.
+
+What it shows:
+
+- **kreplay is punctual:** 99.87 % of records were handed to the producer within 1 ms of their schedule, at 3x speed with real bursts.
+- **The producer and broker add the larger part of the variation:** the ack p99 is about 2.4 ms on this shared 4-vCPU runner with the broker on the same machine.
+- **The cadence a consumer sees is still close to the original:** 99.84 % of gaps between consecutive records arrived within 1 ms of their original length. The worst case was one stall of about 97 ms on the broker side, seen in the ack, jitter and interval error together but not in kreplay's lag.
+
 ## Reading the numbers
 
 - **The scheduler holds the cadence.** In dry runs, p99 stays under about 65 µs at every rate on both machines, and 99.9 % or more of sends start within 1 ms. The rare 1 to 3 ms outliers appear even with nothing else running, so they come from the shared virtual machine pausing the thread, not from the code. A language without a garbage collector would see the same pauses.
