@@ -55,6 +55,14 @@ public final class Replayer {
               options.reportInterval().isZero()
                   ? null
                   : new IntervalLagRecorder(options.reportInterval())) {
+        ConcurrentLatencyStats ack = new ConcurrentLatencyStats();
+        sender.onAck(
+            nanos -> {
+              ack.record(nanos);
+              if (intervals != null) {
+                intervals.recordAck(nanos);
+              }
+            });
         Run run = new Run(source, sender, scenario, intervals);
         Thread scheduler = new Thread(run, "kreplay-scheduler");
         scheduler.start();
@@ -63,11 +71,17 @@ public final class Replayer {
           throw new IllegalStateException(
               "Replay failed: " + run.failure.getMessage(), run.failure);
         }
-        List<ReplayReport.Window> windows = intervals == null ? List.of() : intervals.finish();
         List<ReplayReport.GcActivity> gcActivity = gc.snapshot();
         log.info("Waiting for {} in-flight sends to complete", run.sent);
         sender.flush();
-        return run.report(sender.failures(), source.starvations(), windows, gcActivity);
+        List<ReplayReport.Window> windows = intervals == null ? List.of() : intervals.finish();
+        return run.report(
+            sender.runId(),
+            ack.summary(),
+            sender.failures(),
+            source.starvations(),
+            windows,
+            gcActivity);
       }
     }
   }
@@ -169,7 +183,7 @@ public final class Replayer {
       if (intervals != null) {
         intervals.record(before - target);
       }
-      sender.send(record, before);
+      sender.send(record, target, before);
       long after = System.nanoTime();
       sendCall.record(after - before);
       if (after - target > SLOW_SEND_NANOS && log.isDebugEnabled()) {
@@ -186,6 +200,8 @@ public final class Replayer {
     }
 
     ReplayReport report(
+        String runId,
+        LatencyStats.Summary ack,
         long failures,
         long starvations,
         List<ReplayReport.Window> windows,
@@ -194,6 +210,7 @@ public final class Replayer {
           Duration.ofNanos(Math.round((lastTimestamp - firstTimestamp) * 1e6 / options.speed()));
       Duration elapsed = Duration.ofNanos(sent == 0 ? 0 : lastSendNanos - startNanos);
       return new ReplayReport(
+          runId,
           scenario,
           options.speed(),
           sent,
@@ -202,6 +219,7 @@ public final class Replayer {
           elapsed,
           lag.summary(),
           sendCall.summary(),
+          ack,
           starvations,
           stopped,
           windows,

@@ -1,5 +1,6 @@
 package io.kreplay;
 
+import io.kreplay.cli.CadenceCommand;
 import io.kreplay.cli.ExitCodes;
 import io.kreplay.cli.GenerateCommand;
 import io.kreplay.cli.InspectCommand;
@@ -21,6 +22,7 @@ import picocli.CommandLine.Command;
       ReplayCommand.class,
       GenerateCommand.class,
       InspectCommand.class,
+      CadenceCommand.class,
       CommandLine.HelpCommand.class
     })
 public final class Main {

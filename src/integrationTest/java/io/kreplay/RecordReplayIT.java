@@ -104,6 +104,7 @@ class RecordReplayIT {
             KafkaRecordSender.Partitioning.ORIGINAL,
             KafkaRecordSender.TimestampMode.ORIGINAL,
             true,
+            "it-run",
             topic(1),
             100)) {
       report =
@@ -193,6 +194,58 @@ class RecordReplayIT {
         .isZero();
     assertThat(consumeAll(target, 2_000)).hasSize(2_000);
     assertThat(java.nio.file.Files.readString(report)).contains("\"messages\": 2000");
+  }
+
+  @Test
+  void measuresArrivalCadence() throws Exception {
+    String target = "cadence-" + UUID.randomUUID();
+    admin
+        .createTopics(
+            List.of(
+                new NewTopic(target, 2, (short) 1)
+                    .configs(Map.of("message.timestamp.type", "LogAppendTime"))))
+        .all()
+        .get();
+    Path scenario = dir.resolve("cadence.krpl");
+    io.kreplay.generate.SyntheticScenario.generate(
+        new io.kreplay.generate.SyntheticScenario.Options(
+            500, Duration.ofSeconds(2), 0, Duration.ZERO, Duration.ZERO, 32, 10, 1, 3),
+        scenario);
+    ReplayReport report;
+    try (KafkaRecordSender sender =
+        new KafkaRecordSender(
+            clientProps(),
+            target,
+            KafkaRecordSender.Partitioning.KEY,
+            KafkaRecordSender.TimestampMode.REPLAY,
+            true,
+            "cadence-run",
+            null,
+            0)) {
+      report =
+          new Replayer(
+                  new ReplayOptions(
+                      1.0, false, 200_000, Duration.ofMillis(100), 1_000, Duration.ZERO))
+              .replay(scenario, sender);
+    }
+    assertThat(report.runId()).isEqualTo("cadence-run");
+    assertThat(report.ack().count()).isEqualTo(1_000);
+
+    io.kreplay.cadence.CadenceReport cadence =
+        new io.kreplay.cadence.CadenceAnalyzer(clientProps(), target, "cadence-run").analyze();
+    assertThat(cadence.arrivalClock()).isEqualTo("LogAppendTime");
+    assertThat(cadence.result().messages()).isEqualTo(1_000);
+    // Loose bounds: CI machines are noisy; the benchmark measures the real numbers.
+    assertThat(cadence.result().medianDelayMicros()).isBetween(-1_000L, 200_000L);
+    assertThat(cadence.result().jitter().p50Micros()).isLessThan(20_000);
+    assertThat(cadence.toJson()).contains("\"kind\": \"cadence\"");
+
+    assertThat(
+            new io.kreplay.cadence.CadenceAnalyzer(clientProps(), target, "another-run")
+                .analyze()
+                .result()
+                .messages())
+        .isZero();
   }
 
   private static Properties clientProps() {

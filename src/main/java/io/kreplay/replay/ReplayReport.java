@@ -7,6 +7,7 @@ import java.util.Locale;
 /**
  * Outcome of a replay run.
  *
+ * @param runId identifier stamped on the replayed records, or {@code null}
  * @param scenario description of the replayed scenario (its source)
  * @param speed the speed factor used
  * @param messages records handed to the sender
@@ -15,12 +16,14 @@ import java.util.Locale;
  * @param elapsed wall time from the scheduled start to the last send
  * @param lag how late each send was issued relative to its scheduled time
  * @param sendCall how long each call into the sender took
+ * @param ack time from each send to the broker's acknowledgement (empty for a dry run)
  * @param starvations times the scheduler had to wait for the file reader
  * @param stopped whether the run was interrupted before the end of the scenario
  * @param windows lag per time window, when interval reporting is on
  * @param gc garbage collector activity during the run
  */
 public record ReplayReport(
+    String runId,
     String scenario,
     double speed,
     long messages,
@@ -29,6 +32,7 @@ public record ReplayReport(
     Duration elapsed,
     LatencyStats.Summary lag,
     LatencyStats.Summary sendCall,
+    LatencyStats.Summary ack,
     long starvations,
     boolean stopped,
     List<Window> windows,
@@ -45,8 +49,10 @@ public record ReplayReport(
    * @param start offset of the window from the start of the run
    * @param length window length
    * @param lag lag of the sends issued in the window
+   * @param ack acknowledgement latency of the acks received in the window
    */
-  public record Window(Duration start, Duration length, LatencyStats.Summary lag) {}
+  public record Window(
+      Duration start, Duration length, LatencyStats.Summary lag, LatencyStats.Summary ack) {}
 
   /**
    * Activity of one garbage collector during the run.
@@ -80,13 +86,15 @@ public record ReplayReport(
       extra.append(
           String.format(
               Locale.ROOT,
-              "%n  window %6ds  %d msgs, lag p50 %.1f  p99 %.1f  p99.9 %.1f  max %.1f us",
+              "%n  window %6ds  %d msgs, lag p50 %.1f  p99 %.1f  p99.9 %.1f  max %.1f us;"
+                  + " ack p99 %.1f us",
               w.start().toSeconds(),
               w.lag().count(),
               w.lag().p50Micros(),
               w.lag().p99Micros(),
               w.lag().p999Micros(),
-              w.lag().maxMicros()));
+              w.lag().maxMicros(),
+              w.ack().p99Micros()));
     }
     return summaryText() + extra;
   }
@@ -102,7 +110,9 @@ public record ReplayReport(
           lag (us)      p50 %.1f  p90 %.1f  p99 %.1f  p99.9 %.1f  max %.1f  mean %.1f
           lag <= 1 ms   %.3f %%
           send call (us) p50 %.1f  p99 %.1f  p99.9 %.1f  max %.1f
-          starvations   %d""",
+          ack (us)      p50 %.1f  p99 %.1f  p99.9 %.1f  max %.1f  (%d acks)
+          starvations   %d
+          run id        %s""",
         scenario,
         trim(speed),
         messages,
@@ -122,7 +132,13 @@ public record ReplayReport(
         sendCall.p99Micros(),
         sendCall.p999Micros(),
         sendCall.maxMicros(),
-        starvations);
+        ack.p50Micros(),
+        ack.p99Micros(),
+        ack.p999Micros(),
+        ack.maxMicros(),
+        ack.count(),
+        starvations,
+        runId == null ? "-" : runId);
   }
 
   /** A JSON object with every field, for scripts and CI. */
@@ -131,6 +147,7 @@ public record ReplayReport(
         Locale.ROOT,
         """
         {
+          "runId": %s,
           "scenario": %s,
           "speed": %s,
           "messages": %d,
@@ -140,6 +157,7 @@ public record ReplayReport(
           "messagesPerSecond": %.1f,
           "lagMicros": %s,
           "sendCallMicros": %s,
+          "ackMicros": %s,
           "starvations": %d,
           "stopped": %s,
           "gc": [%s],
@@ -147,6 +165,7 @@ public record ReplayReport(
           "environment": {"javaVersion": %s, "availableProcessors": %d, "os": %s}
         }
         """,
+        runId == null ? "null" : quote(runId),
         quote(scenario),
         trim(speed),
         messages,
@@ -156,6 +175,7 @@ public record ReplayReport(
         messagesPerSecond(),
         json(lag),
         json(sendCall),
+        json(ack),
         starvations,
         stopped,
         String.join(", ", gc.stream().map(ReplayReport::json).toList()),
@@ -178,10 +198,12 @@ public record ReplayReport(
   private static String json(Window w) {
     return String.format(
         Locale.ROOT,
-        "{\"startSeconds\": %.3f, \"lengthSeconds\": %.3f, \"lagMicros\": %s}",
+        "{\"startSeconds\": %.3f, \"lengthSeconds\": %.3f, \"lagMicros\": %s,"
+            + " \"ackMicros\": %s}",
         w.start().toNanos() / 1e9,
         w.length().toNanos() / 1e9,
-        json(w.lag()));
+        json(w.lag()),
+        json(w.ack()));
   }
 
   private static String json(LatencyStats.Summary s) {

@@ -18,12 +18,16 @@ def main() -> int:
     directory = pathlib.Path(sys.argv[1])
     annotations = "--annotations" in sys.argv[2:]
     rows = []
+    cadences = []
     for path in directory.glob("*.json"):
         if "." not in path.stem:
             continue
         report = json.loads(path.read_text())
         name, mode = path.stem.rsplit(".", 1)
-        rows.append((name, mode, report))
+        if report.get("kind") == "cadence":
+            cadences.append((name, report))
+        else:
+            rows.append((name, mode, report))
     order = {"steady-1k": 0, "steady-10k": 1, "steady-100k": 2, "bursty": 3}
     rows.sort(key=lambda row: (order.get(row[0], 9), row[0], row[1] != "dry-run"))
 
@@ -67,17 +71,46 @@ def main() -> int:
                 f"\nGC during {name} ({mode}): {g['collector']}: {g['count']}, "
                 f"total {g['totalMillis']} ms, max {g['maxMillis']} ms"
             )
+    for name, r in cadences:
+        print()
+        print(
+            f"**{name}: arrival at the broker vs. schedule** ({r['messages']} messages, "
+            f"arrival clock {r['arrivalClock']}, median delay {fmt(r['medianDelayMicros'])})"
+        )
+        print()
+        print("| Metric | p50 | p99 | p99.9 | Max | Within 1 ms |")
+        print("|---|---:|---:|---:|---:|---:|")
+        for label, key in (("Jitter", "jitterMicros"), ("Interval error", "intervalErrorMicros")):
+            m = r[key]
+            print(
+                f"| {label} | {fmt(m['p50'])} | {fmt(m['p99'])} | {fmt(m['p999'])} "
+                f"| {fmt(m['max'])} | {m['withinOneMsPercent']:.3f} % |"
+            )
     if annotations:
+        for name, r in cadences:
+            j, i = r["jitterMicros"], r["intervalErrorMicros"]
+            print(
+                f"::notice title=kreplay {name} cadence::messages={r['messages']} "
+                f"clock={r['arrivalClock']} medianDelay={r['medianDelayMicros']}us "
+                f"jitter p50={j['p50']}us p99={j['p99']}us p999={j['p999']}us max={j['max']}us "
+                f"within1ms={j['withinOneMsPercent']:.3f}% | interval p50={i['p50']}us "
+                f"p99={i['p99']}us p999={i['p999']}us max={i['max']}us "
+                f"within1ms={i['withinOneMsPercent']:.3f}%",
+                file=sys.stderr,
+            )
         for name, mode, r in rows:
             windows = r.get("windows") or []
             if windows:
                 p99 = ",".join(f"{w['lagMicros']['p99']:.0f}" for w in windows)
                 p999 = ",".join(f"{w['lagMicros']['p999']:.0f}" for w in windows)
                 worst = ",".join(f"{w['lagMicros']['max']:.0f}" for w in windows)
+                acks = ",".join(
+                    f"{w['ackMicros']['p99']:.0f}" for w in windows if "ackMicros" in w
+                )
                 print(
                     f"::notice title=kreplay {name} {mode} windows::"
                     f"window={windows[0]['lengthSeconds']:.0f}s p99us=[{p99}] "
-                    f"p999us=[{p999}] maxus=[{worst}]",
+                    f"p999us=[{p999}] maxus=[{worst}] ackP99us=[{acks}]",
                     file=sys.stderr,
                 )
             # GitHub keeps at most 10 notices per step, so GC detail is only annotated for long
@@ -94,10 +127,20 @@ def main() -> int:
                 f"::notice title=kreplay {name} {mode}::messages={r['messages']} "
                 f"rate={r['messagesPerSecond']:.0f} p50={lag['p50']}us p99={lag['p99']}us "
                 f"p999={lag['p999']}us max={lag['max']}us within1ms={lag['withinOneMsPercent']:.3f}% "
-                f"sendCallP999={r['sendCallMicros']['p999']}us failures={r['failures']}",
+                f"sendCallP999={r['sendCallMicros']['p999']}us "
+                f"{ack_text(r)}failures={r['failures']}",
                 file=sys.stderr,
             )
     return 0
+
+
+def ack_text(report: dict) -> str:
+    ack = report.get("ackMicros")
+    if not ack or not ack["count"]:
+        return ""
+    return (
+        f"ack p50={ack['p50']}us p99={ack['p99']}us p999={ack['p999']}us max={ack['max']}us "
+    )
 
 
 def start(window: dict) -> str:

@@ -17,8 +17,10 @@ create() {
     --partitions "$2" "${@:3}"
 }
 
-# Short retention keeps long replays from filling the disk.
-create bench-out 6 --config retention.ms=600000 --config segment.ms=60000
+# Short retention keeps long replays from filling the disk. LogAppendTime makes each record's
+# timestamp the broker's arrival time, which the cadence command compares with the schedule.
+create bench-out 6 --config "retention.ms=${BENCH_OUT_RETENTION_MS:-600000}" --config segment.ms=60000 \
+  --config message.timestamp.type=LogAppendTime
 create kreplay-warmup 6
 for spec in "$@"; do
   create "${spec%%:*}" "${spec##*:}"

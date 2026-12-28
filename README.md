@@ -35,6 +35,7 @@ kreplay record -b localhost:9092 -t orders --from latest --for 5m -o live.krpl.g
 | `replay` | Publishes a scenario to a topic on its original timeline, scaled by `--speed`, and reports the lag of every send. |
 | `generate` | Writes a synthetic scenario with a fixed rate and optional bursts, to test precision against a known cadence. |
 | `inspect` | Prints a scenario's source, timestamp type, size, span and peak rates. |
+| `cadence` | Reads the topic a replay wrote to and compares when each record reached the broker with when it was scheduled. |
 
 Run `kreplay help <command>` for every option.
 
@@ -46,10 +47,21 @@ Kafka settings come from a standard client properties file (`--config client.pro
 
 - `--warm-up-topic <topic>`: the first sends through a new producer take several milliseconds (class loading and JIT). Sending throwaway messages to a separate topic first keeps that out of the run. Never point it at the target topic.
 - `--dry-run`: runs the scheduler without a broker, to measure what the machine itself can do.
+- `--report-interval 5m`: also reports lag and acknowledgement latency per window, to see whether precision drifts over a long run.
 - `--spread-within-ms`: spreads messages that share a timestamp across that millisecond instead of sending them back to back.
 - `--spin-threshold` (default `200us`): how long before each send the scheduler stops parking and spins.
 - `--partitioning KEY|ORIGINAL` and `--timestamps REPLAY|ORIGINAL`: hash the original key or reuse the original partition number; stamp records with the replay time or keep the recorded timestamp.
 - JVM: the launcher uses generational ZGC. For benchmarks, also fix and pre-touch the heap: `JAVA_OPTS="-Xms2g -Xmx2g -XX:+AlwaysPreTouch"`.
+
+### What the numbers mean
+
+A replay report has three timings, all from the JVM's monotonic clock (`System.nanoTime()`):
+
+- **Lag:** how late each send started compared with its scheduled time, taken just before `producer.send()`. It measures how punctually kreplay hands records to the producer.
+- **Send call:** how long `producer.send()` took to return (serializing, choosing the partition, appending to the producer's buffer).
+- **Ack:** time from the send to the broker's acknowledgement, measured in the producer callback. It includes the producer's buffering, the network and the broker write.
+
+Each replayed record carries headers with its send time and scheduled time (epoch microseconds) and the run id (`--no-timing-headers` turns them off). `kreplay cadence -t <topic> --run <id>` uses them to measure the **arrival cadence**: for each record, the broker's append time minus the scheduled time. A constant delay does not change the cadence, so it reports the **jitter** (distance from the median delay) and the **interval error** (how much each gap between consecutive records was stretched or shrunk). The target topic needs `message.timestamp.type=LogAppendTime` so the record timestamp is the broker's arrival time; those timestamps have millisecond resolution, so single values are accurate to about ±0.5 ms. If kreplay and the broker run on different hosts, clock offset shifts the delay but not the jitter or the interval error.
 
 Exit codes: `0` success, `1` error, `2` invalid arguments, `3` some sends failed, `4` nothing recorded or generated.
 

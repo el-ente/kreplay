@@ -13,7 +13,7 @@ public final class NoopSender implements RecordSender {
   public void prepare() {}
 
   @Override
-  public void send(ScenarioRecord record, long sendNanos) {
+  public void send(ScenarioRecord record, long scheduledNanos, long sendNanos) {
     sent++;
   }
 

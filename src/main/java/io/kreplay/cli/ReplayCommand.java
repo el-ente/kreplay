@@ -11,6 +11,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.UUID;
 import java.util.concurrent.Callable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -66,15 +67,19 @@ public final class ReplayCommand implements Callable<Integer> {
   KafkaRecordSender.TimestampMode timestamps;
 
   @Option(
-      names = "--send-time-header",
+      names = "--timing-headers",
       negatable = true,
       defaultValue = "true",
       fallbackValue = "true",
       description =
-          "Add a "
+          "Add headers with the send time ("
               + KafkaRecordSender.SEND_TIME_HEADER
-              + " header with the send time in epoch microseconds. Default: ${DEFAULT-VALUE}.")
-  boolean sendTimeHeader;
+              + "), the scheduled time ("
+              + KafkaRecordSender.SCHEDULED_TIME_HEADER
+              + "), both in epoch microseconds, and the run id ("
+              + KafkaRecordSender.RUN_HEADER
+              + "). The cadence command needs them. Default: ${DEFAULT-VALUE}.")
+  boolean timingHeaders;
 
   @Option(
       names = "--spread-within-ms",
@@ -146,7 +151,8 @@ public final class ReplayCommand implements Callable<Integer> {
         topic,
         partitioning,
         timestamps,
-        sendTimeHeader,
+        timingHeaders,
+        UUID.randomUUID().toString(),
         warmUpTopic,
         warmUpMessages);
   }

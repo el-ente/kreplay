@@ -3,6 +3,7 @@ package io.kreplay.kafka;
 import io.kreplay.replay.RecordSender;
 import io.kreplay.scenario.ScenarioRecord;
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
@@ -11,11 +12,10 @@ import java.util.Objects;
 import java.util.Properties;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.LockSupport;
-import org.apache.kafka.clients.producer.Callback;
+import java.util.function.LongConsumer;
 import org.apache.kafka.clients.producer.KafkaProducer;
 import org.apache.kafka.clients.producer.ProducerConfig;
 import org.apache.kafka.clients.producer.ProducerRecord;
-import org.apache.kafka.clients.producer.RecordMetadata;
 import org.apache.kafka.common.PartitionInfo;
 import org.apache.kafka.common.header.internals.RecordHeaders;
 import org.apache.kafka.common.serialization.ByteArraySerializer;
@@ -29,6 +29,15 @@ public final class KafkaRecordSender implements RecordSender {
 
   /** Header carrying the send time, in epoch microseconds, as an 8-byte big-endian long. */
   public static final String SEND_TIME_HEADER = "kreplay-send-time-us";
+
+  /**
+   * Header carrying the time the record was scheduled for, in epoch microseconds, as an 8-byte
+   * big-endian long. Comparing it with the broker's append time measures arrival cadence.
+   */
+  public static final String SCHEDULED_TIME_HEADER = "kreplay-scheduled-us";
+
+  /** Header carrying the run identifier as UTF-8, to tell replays into one topic apart. */
+  public static final String RUN_HEADER = "kreplay-run";
 
   private static final Logger log = LoggerFactory.getLogger(KafkaRecordSender.class);
   private static final int MAX_LOGGED_FAILURES = 10;
@@ -54,11 +63,13 @@ public final class KafkaRecordSender implements RecordSender {
   private final String topic;
   private final Partitioning partitioning;
   private final TimestampMode timestampMode;
-  private final boolean sendTimeHeader;
+  private final boolean timingHeaders;
+  private final String runId;
+  private final byte[] runIdBytes;
+  private volatile LongConsumer ackListener = nanos -> {};
   private final String warmUpTopic;
   private final int warmUpMessages;
   private final AtomicLong failures = new AtomicLong();
-  private final Callback callback = this::onCompletion;
   private int partitionCount = -1;
   private long epochMicrosAtBase;
   private long nanoBase;
@@ -68,7 +79,8 @@ public final class KafkaRecordSender implements RecordSender {
       String topic,
       Partitioning partitioning,
       TimestampMode timestampMode,
-      boolean sendTimeHeader,
+      boolean timingHeaders,
+      String runId,
       String warmUpTopic,
       int warmUpMessages) {
     if (warmUpMessages < 0) {
@@ -79,7 +91,9 @@ public final class KafkaRecordSender implements RecordSender {
     this.topic = Objects.requireNonNull(topic, "topic");
     this.partitioning = Objects.requireNonNull(partitioning, "partitioning");
     this.timestampMode = Objects.requireNonNull(timestampMode, "timestampMode");
-    this.sendTimeHeader = sendTimeHeader;
+    this.timingHeaders = timingHeaders;
+    this.runId = Objects.requireNonNull(runId, "runId");
+    this.runIdBytes = runId.getBytes(StandardCharsets.UTF_8);
     this.producer = new KafkaProducer<>(withDefaults(producerProperties));
   }
 
@@ -139,7 +153,25 @@ public final class KafkaRecordSender implements RecordSender {
   }
 
   @Override
-  public void send(ScenarioRecord record, long sendNanos) {
+  public void onAck(LongConsumer ackNanos) {
+    this.ackListener = Objects.requireNonNull(ackNanos, "ackNanos");
+  }
+
+  @Override
+  public String runId() {
+    return runId;
+  }
+
+  private long toEpochMicros(long nanos) {
+    return epochMicrosAtBase + Math.floorDiv(nanos - nanoBase, 1_000);
+  }
+
+  private static byte[] longBytes(long value) {
+    return ByteBuffer.allocate(Long.BYTES).putLong(value).array();
+  }
+
+  @Override
+  public void send(ScenarioRecord record, long scheduledNanos, long sendNanos) {
     Integer partition = null;
     if (partitioning == Partitioning.ORIGINAL) {
       if (record.partition() >= partitionCount) {
@@ -160,19 +192,22 @@ public final class KafkaRecordSender implements RecordSender {
     for (ScenarioRecord.Header header : record.headers()) {
       headers.add(header.key(), header.value());
     }
-    if (sendTimeHeader) {
-      long epochMicros = epochMicrosAtBase + (sendNanos - nanoBase) / 1_000;
-      headers.add(SEND_TIME_HEADER, ByteBuffer.allocate(Long.BYTES).putLong(epochMicros).array());
+    if (timingHeaders) {
+      headers.add(SEND_TIME_HEADER, longBytes(toEpochMicros(sendNanos)));
+      headers.add(SCHEDULED_TIME_HEADER, longBytes(toEpochMicros(scheduledNanos)));
+      headers.add(RUN_HEADER, runIdBytes);
     }
     Long timestamp = timestampMode == TimestampMode.ORIGINAL ? record.timestamp() : null;
     producer.send(
         new ProducerRecord<>(topic, partition, timestamp, record.key(), record.value(), headers),
-        callback);
+        (metadata, exception) -> onCompletion(exception, sendNanos));
   }
 
-  private void onCompletion(RecordMetadata metadata, Exception exception) {
+  private void onCompletion(Exception exception, long sendNanos) {
     if (exception != null) {
       recordFailure(exception);
+    } else {
+      ackListener.accept(System.nanoTime() - sendNanos);
     }
   }
 

@@ -102,8 +102,8 @@ class ReplayerTest {
     RecordingSender sender =
         new RecordingSender() {
           @Override
-          public void send(ScenarioRecord record, long sendNanos) {
-            super.send(record, sendNanos);
+          public void send(ScenarioRecord record, long scheduledNanos, long sendNanos) {
+            super.send(record, scheduledNanos, sendNanos);
             if (sequence.size() == 3) {
               replayer.requestStop();
             }
@@ -141,7 +141,7 @@ class ReplayerTest {
     public void prepare() {}
 
     @Override
-    public void send(ScenarioRecord record, long sendNanos) {
+    public void send(ScenarioRecord record, long scheduledNanos, long sendNanos) {
       sequence.add(ByteBuffer.wrap(record.value()).getLong());
       this.sendNanos.add(sendNanos);
     }
