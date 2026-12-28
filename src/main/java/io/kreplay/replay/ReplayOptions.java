@@ -12,13 +12,15 @@ import java.util.Objects;
  * @param spinThresholdNanos how long before each deadline the scheduler stops parking and spins
  * @param warmUp how long to exercise the scheduler before the timed run, so the JIT has compiled it
  * @param prefetchCapacity how many decoded records to keep ready ahead of the scheduler
+ * @param reportInterval summarize lag per window of this length; {@link Duration#ZERO} for none
  */
 public record ReplayOptions(
     double speed,
     boolean spreadWithinMillisecond,
     long spinThresholdNanos,
     Duration warmUp,
-    int prefetchCapacity) {
+    int prefetchCapacity,
+    Duration reportInterval) {
 
   public ReplayOptions {
     if (!(speed > 0) || Double.isInfinite(speed)) {
@@ -34,10 +36,19 @@ public record ReplayOptions(
     if (prefetchCapacity < 1) {
       throw new IllegalArgumentException("prefetch capacity must be at least 1");
     }
+    Objects.requireNonNull(reportInterval, "reportInterval");
+    if (reportInterval.isNegative()) {
+      throw new IllegalArgumentException("report interval must not be negative");
+    }
   }
 
   public static ReplayOptions defaults() {
     return new ReplayOptions(
-        1.0, false, PreciseWaiter.DEFAULT_SPIN_THRESHOLD_NANOS, Duration.ofSeconds(2), 200_000);
+        1.0,
+        false,
+        PreciseWaiter.DEFAULT_SPIN_THRESHOLD_NANOS,
+        Duration.ofSeconds(2),
+        200_000,
+        Duration.ZERO);
   }
 }

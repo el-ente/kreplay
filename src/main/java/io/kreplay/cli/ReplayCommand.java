@@ -117,6 +117,15 @@ public final class ReplayCommand implements Callable<Integer> {
   int prefetch;
 
   @Option(
+      names = "--report-interval",
+      defaultValue = "0s",
+      converter = DurationConverter.class,
+      description =
+          "Also summarize lag per window of this length, e.g. 5m, to see whether precision"
+              + " changes over a long run. 0s turns it off. Default: ${DEFAULT-VALUE}.")
+  Duration reportInterval;
+
+  @Option(
       names = "--report",
       paramLabel = "FILE",
       description = "Also write the replay report as JSON to this file.")
@@ -146,7 +155,12 @@ public final class ReplayCommand implements Callable<Integer> {
   public Integer call() throws Exception {
     ReplayOptions options =
         new ReplayOptions(
-            speed, spreadWithinMillisecond, spinThreshold.toNanos(), warmUp, prefetch);
+            speed,
+            spreadWithinMillisecond,
+            spinThreshold.toNanos(),
+            warmUp,
+            prefetch,
+            reportInterval);
     Replayer replayer = new Replayer(options);
     ReplayReport result;
     try (GracefulShutdown shutdown = new GracefulShutdown(replayer::requestStop);

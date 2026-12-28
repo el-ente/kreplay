@@ -38,18 +38,7 @@ jobs:
         run: ./gradlew installDist :bench:installDist
 
       - name: Start Kafka
-        run: |
-          docker run -d --name kafka -p 9092:9092 apache/kafka:3.9.1
-          for i in $(seq 1 60); do
-            if docker exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list >/dev/null 2>&1; then
-              break
-            fi
-            sleep 1
-          done
-          for spec in binance-trades:3 bench-out:6 kreplay-warmup:6; do
-            docker exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 \
-              --create --topic "${spec%%:*}" --partitions "${spec##*:}"
-          done
+        run: bench/start-kafka.sh binance-trades:3
 
       - name: Capture Binance trades into Kafka
         id: capture

@@ -1,6 +1,7 @@
 package io.kreplay.replay;
 
 import java.time.Duration;
+import java.util.List;
 import java.util.Locale;
 
 /**
@@ -16,6 +17,8 @@ import java.util.Locale;
  * @param sendCall how long each call into the sender took
  * @param starvations times the scheduler had to wait for the file reader
  * @param stopped whether the run was interrupted before the end of the scenario
+ * @param windows lag per time window, when interval reporting is on
+ * @param gc garbage collector activity during the run
  */
 public record ReplayReport(
     String scenario,
@@ -27,7 +30,33 @@ public record ReplayReport(
     LatencyStats.Summary lag,
     LatencyStats.Summary sendCall,
     long starvations,
-    boolean stopped) {
+    boolean stopped,
+    List<Window> windows,
+    List<GcActivity> gc) {
+
+  public ReplayReport {
+    windows = List.copyOf(windows);
+    gc = List.copyOf(gc);
+  }
+
+  /**
+   * Lag within one time window of the run.
+   *
+   * @param start offset of the window from the start of the run
+   * @param length window length
+   * @param lag lag of the sends issued in the window
+   */
+  public record Window(Duration start, Duration length, LatencyStats.Summary lag) {}
+
+  /**
+   * Activity of one garbage collector during the run.
+   *
+   * @param collector the collector's name as the JVM reports it
+   * @param count collections or pauses
+   * @param totalMillis summed duration
+   * @param maxMillis longest single duration
+   */
+  public record GcActivity(String collector, long count, long totalMillis, long maxMillis) {}
 
   public double messagesPerSecond() {
     double seconds = elapsed.toNanos() / 1e9;
@@ -36,6 +65,33 @@ public record ReplayReport(
 
   /** A multi-line human-readable summary. */
   public String toText() {
+    StringBuilder extra = new StringBuilder();
+    for (GcActivity g : gc) {
+      extra.append(
+          String.format(
+              Locale.ROOT,
+              "%n  gc            %s: %d, total %d ms, max %d ms",
+              g.collector(),
+              g.count(),
+              g.totalMillis(),
+              g.maxMillis()));
+    }
+    for (Window w : windows) {
+      extra.append(
+          String.format(
+              Locale.ROOT,
+              "%n  window %6ds  %d msgs, lag p50 %.1f  p99 %.1f  p99.9 %.1f  max %.1f us",
+              w.start().toSeconds(),
+              w.lag().count(),
+              w.lag().p50Micros(),
+              w.lag().p99Micros(),
+              w.lag().p999Micros(),
+              w.lag().maxMicros()));
+    }
+    return summaryText() + extra;
+  }
+
+  private String summaryText() {
     return String.format(
         Locale.ROOT,
         """
@@ -86,6 +142,8 @@ public record ReplayReport(
           "sendCallMicros": %s,
           "starvations": %d,
           "stopped": %s,
+          "gc": [%s],
+          "windows": [%s],
           "environment": {"javaVersion": %s, "availableProcessors": %d, "os": %s}
         }
         """,
@@ -100,9 +158,30 @@ public record ReplayReport(
         json(sendCall),
         starvations,
         stopped,
+        String.join(", ", gc.stream().map(ReplayReport::json).toList()),
+        String.join(", ", windows.stream().map(ReplayReport::json).toList()),
         quote(System.getProperty("java.version")),
         Runtime.getRuntime().availableProcessors(),
         quote(System.getProperty("os.name") + " " + System.getProperty("os.arch")));
+  }
+
+  private static String json(GcActivity g) {
+    return String.format(
+        Locale.ROOT,
+        "{\"collector\": %s, \"count\": %d, \"totalMillis\": %d, \"maxMillis\": %d}",
+        quote(g.collector()),
+        g.count(),
+        g.totalMillis(),
+        g.maxMillis());
+  }
+
+  private static String json(Window w) {
+    return String.format(
+        Locale.ROOT,
+        "{\"startSeconds\": %.3f, \"lengthSeconds\": %.3f, \"lagMicros\": %s}",
+        w.start().toNanos() / 1e9,
+        w.length().toNanos() / 1e9,
+        json(w.lag()));
   }
 
   private static String json(LatencyStats.Summary s) {

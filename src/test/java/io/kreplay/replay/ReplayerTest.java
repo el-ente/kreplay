@@ -65,6 +65,25 @@ class ReplayerTest {
   }
 
   @Test
+  void summarizesLagPerWindow() throws Exception {
+    long[] timestamps = new long[61];
+    for (int i = 0; i < timestamps.length; i++) {
+      timestamps[i] = i * 10L;
+    }
+    Path file = scenario(timestamps);
+    ReplayOptions options =
+        new ReplayOptions(1.0, false, 200_000, Duration.ofMillis(50), 16, Duration.ofMillis(200));
+
+    ReplayReport report = new Replayer(options).replay(file, new RecordingSender());
+
+    assertThat(report.windows()).hasSizeBetween(3, 4);
+    assertThat(report.windows().stream().mapToLong(w -> w.lag().count()).sum()).isEqualTo(61);
+    assertThat(report.windows().get(1).start()).isEqualTo(Duration.ofMillis(200));
+    assertThat(report.toJson()).contains("\"windows\": [{\"startSeconds\": 0.000");
+    assertThat(report.toText()).contains("window");
+  }
+
+  @Test
   void handlesAnEmptyScenario() throws Exception {
     Path file = scenario(new long[0]);
     ReplayReport report = new Replayer(options(1.0, false)).replay(file, new RecordingSender());
@@ -98,7 +117,7 @@ class ReplayerTest {
   }
 
   private static ReplayOptions options(double speed, boolean spread) {
-    return new ReplayOptions(speed, spread, 200_000, Duration.ofMillis(50), 16);
+    return new ReplayOptions(speed, spread, 200_000, Duration.ofMillis(50), 16, Duration.ZERO);
   }
 
   private Path scenario(long[] timestamps) throws IOException {

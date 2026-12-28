@@ -107,7 +107,9 @@ class RecordReplayIT {
             topic(1),
             100)) {
       report =
-          new Replayer(new ReplayOptions(4.0, false, 200_000, Duration.ofMillis(100), 1_000))
+          new Replayer(
+                  new ReplayOptions(
+                      4.0, false, 200_000, Duration.ofMillis(100), 1_000, Duration.ZERO))
               .replay(scenario, sender);
     }
     assertThat(report.messages()).isEqualTo(300);

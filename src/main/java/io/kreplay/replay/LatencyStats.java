@@ -5,7 +5,7 @@ import org.HdrHistogram.Histogram;
 
 /** Records non-negative durations in nanoseconds and summarizes them in microseconds. */
 public final class LatencyStats {
-  private static final long MAX_TRACKABLE_NANOS = TimeUnit.HOURS.toNanos(1);
+  static final long MAX_TRACKABLE_NANOS = TimeUnit.HOURS.toNanos(1);
 
   private final Histogram histogram = new Histogram(MAX_TRACKABLE_NANOS, 3);
 
@@ -13,7 +13,11 @@ public final class LatencyStats {
    * Records a duration. Negative values are clamped to zero, huge ones to the trackable maximum.
    */
   public void record(long nanos) {
-    histogram.recordValue(Math.min(Math.max(nanos, 0), MAX_TRACKABLE_NANOS));
+    histogram.recordValue(clamp(nanos));
+  }
+
+  static long clamp(long nanos) {
+    return Math.min(Math.max(nanos, 0), MAX_TRACKABLE_NANOS);
   }
 
   public long count() {
@@ -21,6 +25,10 @@ public final class LatencyStats {
   }
 
   public Summary summary() {
+    return summarize(histogram);
+  }
+
+  static Summary summarize(Histogram histogram) {
     if (histogram.getTotalCount() == 0) {
       return new Summary(0, 0, 0, 0, 0, 0, 0, 100.0);
     }

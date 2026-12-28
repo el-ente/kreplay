@@ -1,0 +1,119 @@
+name: Long benchmark
+
+# Replays for a long time (one hour by default) to see whether precision holds or degrades,
+# reporting lag per window and garbage collector activity. Each job runs on its own runner so
+# the runs do not compete for CPU. Start it from the Actions tab, or by pushing a branch named
+# bench/long-*.
+on:
+  workflow_dispatch:
+    inputs:
+      duration:
+        description: Length of each run (synthetic scenario and Binance capture)
+        default: 1h
+      interval:
+        description: Window for the lag breakdown
+        default: 5m
+  push:
+    branches: ["bench/long-*"]
+
+permissions:
+  contents: read
+
+env:
+  DURATION: ${{ inputs.duration || '1h' }}
+  INTERVAL: ${{ inputs.interval || '5m' }}
+  JAVA_OPTS: -Xms2g -Xmx2g -XX:+AlwaysPreTouch
+  KREPLAY: build/install/kreplay/bin/kreplay
+
+jobs:
+  synthetic:
+    name: Synthetic (${{ matrix.mode }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [kafka, dry-run]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: gradle/actions/setup-gradle@v5
+      - name: Build
+        run: ./gradlew installDist
+      - name: Prepare scratch space
+        run: |
+          df -h / /mnt || true
+          sudo mkdir -p /mnt/kreplay && sudo chown "$USER" /mnt/kreplay
+      - name: Start Kafka
+        if: matrix.mode == 'kafka'
+        run: bench/start-kafka.sh
+      - name: Generate the scenario
+        # About 9,600 msg/s on average: 8k msg/s with 500 ms bursts at 40k msg/s every 10 s.
+        run: |
+          "$KREPLAY" generate -o /mnt/kreplay/long.krpl --duration "$DURATION" \
+            --rate 8000 --burst-rate 40000 --burst-every 10s --burst-length 500ms --value-size 100
+          ls -lh /mnt/kreplay/long.krpl
+      - name: Replay
+        run: |
+          mkdir -p results
+          args=(-i /mnt/kreplay/long.krpl --report-interval "$INTERVAL"
+                --report "results/long-synthetic.${{ matrix.mode }}.json")
+          if [[ "${{ matrix.mode }}" == "dry-run" ]]; then
+            "$KREPLAY" replay "${args[@]}" --dry-run
+          else
+            "$KREPLAY" replay "${args[@]}" -b localhost:9092 -t bench-out --warm-up-topic kreplay-warmup
+          fi
+      - name: Summarize
+        if: always()
+        run: python3 bench/summarize.py results --annotations >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v5
+        if: always()
+        with:
+          name: long-synthetic-${{ matrix.mode }}
+          path: results/
+
+  binance:
+    name: Binance
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: gradle/actions/setup-gradle@v5
+      - name: Build
+        run: ./gradlew installDist :bench:installDist
+      - name: Start Kafka
+        run: bench/start-kafka.sh binance-trades:3
+      - name: Capture Binance trades into Kafka
+        run: |
+          capture="PT$(echo "$DURATION" | tr '[:lower:]' '[:upper:]')"
+          bench/build/install/binance-feed/bin/binance-feed \
+            -b localhost:9092 -t binance-trades --duration "$capture" \
+            --url wss://data-stream.binance.vision/stream \
+            --url wss://stream.binance.us:9443/stream
+      - name: Record and inspect
+        run: |
+          mkdir -p results
+          "$KREPLAY" record -b localhost:9092 -t binance-trades -o results/binance-long.krpl.gz \
+            --from earliest --to now
+          "$KREPLAY" inspect results/binance-long.krpl.gz | tee results/binance-long.inspect.txt
+          echo "::notice title=Binance long scenario::$(tr -s ' \n' ' ' < results/binance-long.inspect.txt)"
+      - name: Replay
+        run: |
+          "$KREPLAY" replay -b localhost:9092 -i results/binance-long.krpl.gz -t bench-out \
+            --warm-up-topic kreplay-warmup --report-interval "$INTERVAL" \
+            --report results/binance-long.kafka.json
+      - name: Summarize
+        if: always()
+        run: python3 bench/summarize.py results --annotations >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v5
+        if: always()
+        with:
+          name: long-binance
+          path: results/

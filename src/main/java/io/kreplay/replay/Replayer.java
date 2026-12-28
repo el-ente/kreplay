@@ -50,16 +50,25 @@ public final class Replayer {
       sender.prepare();
       warmUp();
 
-      Run run = new Run(source, sender, scenario);
-      Thread scheduler = new Thread(run, "kreplay-scheduler");
-      scheduler.start();
-      scheduler.join();
-      if (run.failure != null) {
-        throw new IllegalStateException("Replay failed: " + run.failure.getMessage(), run.failure);
+      try (GcMonitor gc = new GcMonitor();
+          IntervalLagRecorder intervals =
+              options.reportInterval().isZero()
+                  ? null
+                  : new IntervalLagRecorder(options.reportInterval())) {
+        Run run = new Run(source, sender, scenario, intervals);
+        Thread scheduler = new Thread(run, "kreplay-scheduler");
+        scheduler.start();
+        scheduler.join();
+        if (run.failure != null) {
+          throw new IllegalStateException(
+              "Replay failed: " + run.failure.getMessage(), run.failure);
+        }
+        List<ReplayReport.Window> windows = intervals == null ? List.of() : intervals.finish();
+        List<ReplayReport.GcActivity> gcActivity = gc.snapshot();
+        log.info("Waiting for {} in-flight sends to complete", run.sent);
+        sender.flush();
+        return run.report(sender.failures(), source.starvations(), windows, gcActivity);
       }
-      log.info("Waiting for {} in-flight sends to complete", run.sent);
-      sender.flush();
-      return run.report(sender.failures(), source.starvations());
     }
   }
 
@@ -86,6 +95,7 @@ public final class Replayer {
     private final PrefetchingSource source;
     private final RecordSender sender;
     private final String scenario;
+    private final IntervalLagRecorder intervals;
     private final LatencyStats lag = new LatencyStats();
     private final LatencyStats sendCall = new LatencyStats();
     private long sent;
@@ -96,7 +106,12 @@ public final class Replayer {
     private boolean stopped;
     private Throwable failure;
 
-    Run(PrefetchingSource source, RecordSender sender, String scenario) {
+    Run(
+        PrefetchingSource source,
+        RecordSender sender,
+        String scenario,
+        IntervalLagRecorder intervals) {
+      this.intervals = intervals;
       this.source = source;
       this.sender = sender;
       this.scenario = scenario;
@@ -113,6 +128,9 @@ public final class Replayer {
         firstTimestamp = record.timestamp();
         startNanos = System.nanoTime() + START_DELAY_NANOS;
         lastSendNanos = startNanos;
+        if (intervals != null) {
+          intervals.start(startNanos);
+        }
         Schedule schedule = new Schedule(startNanos, firstTimestamp, options.speed());
         List<ScenarioRecord> group = new ArrayList<>();
         while (record != null) {
@@ -148,6 +166,9 @@ public final class Replayer {
       waiter.waitUntil(target);
       long before = System.nanoTime();
       lag.record(before - target);
+      if (intervals != null) {
+        intervals.record(before - target);
+      }
       sender.send(record, before);
       long after = System.nanoTime();
       sendCall.record(after - before);
@@ -164,7 +185,11 @@ public final class Replayer {
       sent++;
     }
 
-    ReplayReport report(long failures, long starvations) {
+    ReplayReport report(
+        long failures,
+        long starvations,
+        List<ReplayReport.Window> windows,
+        List<ReplayReport.GcActivity> gcActivity) {
       Duration span =
           Duration.ofNanos(Math.round((lastTimestamp - firstTimestamp) * 1e6 / options.speed()));
       Duration elapsed = Duration.ofNanos(sent == 0 ? 0 : lastSendNanos - startNanos);
@@ -178,7 +203,9 @@ public final class Replayer {
           lag.summary(),
           sendCall.summary(),
           starvations,
-          stopped);
+          stopped,
+          windows,
+          gcActivity);
     }
   }
 }
