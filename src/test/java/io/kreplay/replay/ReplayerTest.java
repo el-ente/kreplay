@@ -72,7 +72,8 @@ class ReplayerTest {
     }
     Path file = scenario(timestamps);
     ReplayOptions options =
-        new ReplayOptions(1.0, false, 200_000, Duration.ofMillis(50), 16, Duration.ofMillis(200));
+        new ReplayOptions(
+            1.0, false, 200_000, Duration.ofMillis(50), 16_384, Duration.ofMillis(200));
 
     ReplayReport report = new Replayer(options).replay(file, new RecordingSender());
 
@@ -81,6 +82,27 @@ class ReplayerTest {
     assertThat(report.windows().get(1).start()).isEqualTo(Duration.ofMillis(200));
     assertThat(report.toJson()).contains("\"windows\": [{\"startSeconds\": 0.000");
     assertThat(report.toText()).contains("window");
+  }
+
+  @Test
+  void stopsOnAFatalSenderError() throws Exception {
+    long[] timestamps = new long[20];
+    for (int i = 0; i < timestamps.length; i++) {
+      timestamps[i] = i * 5L;
+    }
+    Path file = scenario(timestamps);
+    RecordingSender sender =
+        new RecordingSender() {
+          @Override
+          public Throwable fatalError() {
+            return sequence.size() >= 2 ? new IllegalStateException("not authorized") : null;
+          }
+        };
+
+    org.assertj.core.api.Assertions.assertThatThrownBy(
+            () -> new Replayer(options(1.0, false)).replay(file, sender))
+        .hasMessageContaining("not authorized");
+    assertThat(sender.sequence).hasSize(2);
   }
 
   @Test
@@ -117,7 +139,7 @@ class ReplayerTest {
   }
 
   private static ReplayOptions options(double speed, boolean spread) {
-    return new ReplayOptions(speed, spread, 200_000, Duration.ofMillis(50), 16, Duration.ZERO);
+    return new ReplayOptions(speed, spread, 200_000, Duration.ofMillis(50), 16_384, Duration.ZERO);
   }
 
   private Path scenario(long[] timestamps) throws IOException {

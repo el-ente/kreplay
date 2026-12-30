@@ -85,6 +85,16 @@ class RecordReplayIT {
 
     assertThat(result.messages()).isEqualTo(300);
     assertThat(result.timestampType()).isEqualTo("CreateTime");
+    try (ScenarioReader reader = new ScenarioReader(scenario)) {
+      assertThat(reader.header().partitions())
+          .containsOnlyKeys(0, 1, 2)
+          .allSatisfy(
+              (partition, range) -> {
+                assertThat(range.firstOffset()).isZero();
+                assertThat(range.lastOffset()).isEqualTo(99);
+                assertThat(range.messages()).isEqualTo(100);
+              });
+    }
     List<ScenarioRecord> recorded = readAll(scenario);
     assertThat(recorded).isSortedAccordingTo(ScenarioRecord.REPLAY_ORDER);
     assertThat(recorded.get(0).timestamp()).isEqualTo(base);
@@ -110,7 +120,7 @@ class RecordReplayIT {
       report =
           new Replayer(
                   new ReplayOptions(
-                      4.0, false, 200_000, Duration.ofMillis(100), 1_000, Duration.ZERO))
+                      4.0, false, 200_000, Duration.ofMillis(100), 1L << 20, Duration.ZERO))
               .replay(scenario, sender);
     }
     assertThat(report.messages()).isEqualTo(300);
@@ -225,7 +235,7 @@ class RecordReplayIT {
       report =
           new Replayer(
                   new ReplayOptions(
-                      1.0, false, 200_000, Duration.ofMillis(100), 1_000, Duration.ZERO))
+                      1.0, false, 200_000, Duration.ofMillis(100), 1L << 20, Duration.ZERO))
               .replay(scenario, sender);
     }
     assertThat(report.runId()).isEqualTo("cadence-run");

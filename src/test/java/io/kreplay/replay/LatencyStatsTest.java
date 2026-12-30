@@ -31,6 +31,6 @@ class LatencyStatsTest {
 
   @Test
   void quotesJsonStrings() {
-    assertThat(ReplayReport.quote("a\"b\\c\n")).isEqualTo("\"a\\\"b\\\\c\\n\"");
+    assertThat(io.kreplay.util.Json.quote("a\"b\\c\n")).isEqualTo("\"a\\\"b\\\\c\\n\"");
   }
 }

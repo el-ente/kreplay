@@ -17,6 +17,11 @@ import org.apache.kafka.clients.producer.KafkaProducer;
 import org.apache.kafka.clients.producer.ProducerConfig;
 import org.apache.kafka.clients.producer.ProducerRecord;
 import org.apache.kafka.common.PartitionInfo;
+import org.apache.kafka.common.errors.AuthenticationException;
+import org.apache.kafka.common.errors.AuthorizationException;
+import org.apache.kafka.common.errors.InvalidTopicException;
+import org.apache.kafka.common.errors.ProducerFencedException;
+import org.apache.kafka.common.errors.UnsupportedVersionException;
 import org.apache.kafka.common.header.internals.RecordHeaders;
 import org.apache.kafka.common.serialization.ByteArraySerializer;
 import org.slf4j.Logger;
@@ -67,6 +72,7 @@ public final class KafkaRecordSender implements RecordSender {
   private final String runId;
   private final byte[] runIdBytes;
   private volatile LongConsumer ackListener = nanos -> {};
+  private volatile Throwable fatalError;
   private final String warmUpTopic;
   private final int warmUpMessages;
   private final AtomicLong failures = new AtomicLong();
@@ -211,7 +217,24 @@ public final class KafkaRecordSender implements RecordSender {
     }
   }
 
+  @Override
+  public Throwable fatalError() {
+    return fatalError;
+  }
+
+  /** Errors that no retry can fix; continuing would only count more failures. */
+  static boolean isFatal(Throwable exception) {
+    return exception instanceof AuthenticationException
+        || exception instanceof AuthorizationException
+        || exception instanceof ProducerFencedException
+        || exception instanceof UnsupportedVersionException
+        || exception instanceof InvalidTopicException;
+  }
+
   private void recordFailure(Exception exception) {
+    if (fatalError == null && isFatal(exception)) {
+      fatalError = exception;
+    }
     long n = failures.incrementAndGet();
     if (n <= MAX_LOGGED_FAILURES) {
       log.error("Send to {} failed: {}", topic, exception.toString());

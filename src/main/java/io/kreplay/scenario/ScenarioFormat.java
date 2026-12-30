@@ -10,13 +10,20 @@ import java.util.List;
 /**
  * Binary encoding shared by scenario files and the sorter's temporary chunk files.
  *
- * <p>A scenario file is: magic, version, header, then for every record a {@code 1} marker byte
- * followed by the record, and finally a {@code 0} marker byte followed by the record count. The
- * trailer makes truncated files detectable.
+ * <p>A scenario file is: magic, version, header (source, timestamp type, creation time and, from
+ * version 2, the offset range recorded from each partition), then for every record a {@code 1}
+ * marker byte followed by the record, and finally a {@code 0} marker byte followed by the record
+ * count. The trailer makes truncated files detectable.
  */
 final class ScenarioFormat {
   static final int MAGIC = 0x4B52504C; // "KRPL"
-  static final int VERSION = 1;
+
+  /** Version written. Version 2 added per-partition offset ranges to the header. */
+  static final int VERSION = 2;
+
+  /** Oldest version still readable. */
+  static final int MIN_VERSION = 1;
+
   static final int RECORD_MARKER = 1;
   static final int END_MARKER = 0;
   private static final int NULL_LENGTH = -1;

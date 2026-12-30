@@ -104,7 +104,8 @@ public final class SyntheticScenario {
       for (long ms = 0; ms < durationMillis; ms++) {
         double rate = options.inBurst(ms) ? options.burstRate() : options.rate();
         accumulator += rate / 1000.0;
-        long count = (long) accumulator;
+        // The epsilon absorbs floating-point error, so 100 msg/s for 1 s yields 100, not 99.
+        long count = (long) (accumulator + 1e-9);
         accumulator -= count;
         for (long i = 0; i < count; i++) {
           int keyIndex = random.nextInt(options.keyCount());

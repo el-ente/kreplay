@@ -11,6 +11,7 @@ import org.slf4j.LoggerFactory;
 import picocli.CommandLine.Command;
 import picocli.CommandLine.Mixin;
 import picocli.CommandLine.Option;
+import picocli.CommandLine.Spec;
 
 @Command(
     name = "cadence",
@@ -18,6 +19,10 @@ import picocli.CommandLine.Option;
         "Read a topic that kreplay replayed into and measure how closely records arrived on their"
             + " schedule. The topic should use message.timestamp.type=LogAppendTime.")
 public final class CadenceCommand implements Callable<Integer> {
+  @Mixin OutputOptions format;
+
+  @Spec picocli.CommandLine.Model.CommandSpec spec;
+
   private static final Logger log = LoggerFactory.getLogger(CadenceCommand.class);
 
   @Mixin KafkaOptions kafka;
@@ -40,6 +45,10 @@ public final class CadenceCommand implements Callable<Integer> {
   public Integer call() throws Exception {
     CadenceReport result = new CadenceAnalyzer(kafka.toProperties(), topic, runId).analyze();
     log.info("{}", result.toText());
+    if (format.json) {
+      spec.commandLine().getOut().println(result.toJson().strip());
+      spec.commandLine().getOut().flush();
+    }
     if (report != null) {
       Files.createDirectories(report.toAbsolutePath().getParent());
       Files.writeString(report, result.toJson(), StandardCharsets.UTF_8);

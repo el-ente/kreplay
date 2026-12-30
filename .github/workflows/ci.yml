@@ -19,8 +19,21 @@ jobs:
           distribution: temurin
           java-version: "21"
       - uses: gradle/actions/setup-gradle@v5
-      - name: Check formatting, compile, run unit and integration tests
-        run: ./gradlew spotlessCheck build
+      - name: Check formatting, compile, run unit and integration tests, package
+        run: ./gradlew spotlessCheck build distZip
+      - name: Check the agent skill installer
+        run: |
+          dest="$(mktemp -d)"
+          ./install.sh --dest "$dest"
+          test -f "$dest/kreplay/SKILL.md"
+          unzip -q build/distributions/*.zip -d "$dest/dist"
+          "$dest"/dist/*/install.sh --dest "$dest/from-zip"
+          test -f "$dest/from-zip/kreplay/reference/security.md"
+      - name: Upload the distribution
+        uses: actions/upload-artifact@v5
+        with:
+          name: kreplay-distribution
+          path: build/distributions/*.zip
       - name: Upload test reports
         if: failure()
         uses: actions/upload-artifact@v5

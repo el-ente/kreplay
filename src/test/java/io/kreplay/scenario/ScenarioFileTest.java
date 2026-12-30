@@ -46,6 +46,47 @@ class ScenarioFileTest {
   }
 
   @Test
+  void roundTripsPartitionOffsetRanges() throws IOException {
+    Path file = dir.resolve("ranges.krpl");
+    ScenarioHeader header =
+        new ScenarioHeader(
+            "orders",
+            "CreateTime",
+            Instant.ofEpochMilli(1_700_000_000_000L),
+            java.util.Map.of(
+                1, new ScenarioHeader.OffsetRange(100, 199, 100),
+                0, new ScenarioHeader.OffsetRange(5, 5, 1)));
+    try (ScenarioWriter writer = new ScenarioWriter(file, header)) {
+      writer.commit();
+    }
+    try (ScenarioReader reader = new ScenarioReader(file)) {
+      assertThat(reader.header()).isEqualTo(header);
+      assertThat(reader.header().partitions().keySet()).containsExactly(0, 1);
+    }
+  }
+
+  @Test
+  void readsVersionOneFiles() throws IOException {
+    Path file = dir.resolve("v1.krpl");
+    try (var out = new java.io.DataOutputStream(Files.newOutputStream(file))) {
+      out.writeInt(ScenarioFormat.MAGIC);
+      out.writeInt(1);
+      out.writeUTF("old");
+      out.writeUTF("CreateTime");
+      out.writeLong(1_700_000_000_000L);
+      out.writeByte(ScenarioFormat.RECORD_MARKER);
+      ScenarioFormat.writeRecord(out, record(7, 0, 3, "k", "v", List.of()));
+      out.writeByte(ScenarioFormat.END_MARKER);
+      out.writeLong(1);
+    }
+    try (ScenarioReader reader = new ScenarioReader(file)) {
+      assertThat(reader.header().source()).isEqualTo("old");
+      assertThat(reader.header().partitions()).isEmpty();
+      assertThat(readAll(reader)).hasSize(1);
+    }
+  }
+
+  @Test
   void rejectsRecordsOutOfTimestampOrder() throws IOException {
     try (ScenarioWriter writer = new ScenarioWriter(dir.resolve("s.krpl"), HEADER)) {
       writer.append(record(5, 0, 0, "a", "a", List.of()));

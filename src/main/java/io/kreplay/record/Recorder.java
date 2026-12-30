@@ -21,6 +21,7 @@ import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.ConsumerRecords;
 import org.apache.kafka.clients.consumer.KafkaConsumer;
 import org.apache.kafka.clients.consumer.OffsetAndTimestamp;
+import org.apache.kafka.clients.consumer.OffsetOutOfRangeException;
 import org.apache.kafka.common.PartitionInfo;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.errors.WakeupException;
@@ -78,8 +79,12 @@ public final class Recorder {
     Properties props = new Properties();
     props.put(ConsumerConfig.CLIENT_ID_CONFIG, "kreplay-record");
     props.put(ConsumerConfig.MAX_POLL_RECORDS_CONFIG, "5000");
+    // Never record aborted transactional messages unless asked to.
+    props.put(ConsumerConfig.ISOLATION_LEVEL_CONFIG, "read_committed");
     props.putAll(userProperties);
     props.put(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, "false");
+    // Fail instead of silently jumping elsewhere if retention deletes records being read.
+    props.put(ConsumerConfig.AUTO_OFFSET_RESET_CONFIG, "none");
     props.put(ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG, ByteArrayDeserializer.class.getName());
     props.put(
         ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG, ByteArrayDeserializer.class.getName());
@@ -105,16 +110,19 @@ public final class Recorder {
       List<TopicPartition> partitions = partitionsOf(consumer);
       consumer.assign(partitions);
       seekToStart(consumer, partitions);
-      Map<TopicPartition, Long> endOffsets =
-          end instanceof EndPosition.Now ? consumer.endOffsets(partitions) : null;
+      Map<TopicPartition, Long> endOffsets = initialEndOffsets(consumer, partitions);
       Instant endInstant = end instanceof EndPosition.At at ? at.instant() : null;
       if (endInstant != null) {
-        log.info("Recording {} until {}", topic, endInstant);
+        log.info(
+            "Recording {} partitions {} until {}", topic, partitionNumbers(partitions), endInstant);
       } else {
         log.info("Recording {} up to end offsets {}", topic, endOffsets);
       }
 
       Set<TimestampType> timestampTypes = EnumSet.noneOf(TimestampType.class);
+      // Per source partition: first offset, last offset, count. Records of one partition arrive
+      // in offset order.
+      Map<Integer, long[]> ranges = new java.util.TreeMap<>();
       long nextProgress = System.nanoTime() + PROGRESS_INTERVAL_NANOS;
       boolean stoppedEarly = false;
       while (true) {
@@ -135,6 +143,12 @@ public final class Recorder {
         } catch (WakeupException e) {
           stoppedEarly = true;
           break;
+        } catch (OffsetOutOfRangeException e) {
+          throw new IllegalStateException(
+              "Records were deleted by the topic's retention before they could be read, at "
+                  + e.offsetOutOfRangePartitions()
+                  + ". Record a later range, for example with a later --from.",
+              e);
         }
         for (ConsumerRecord<byte[], byte[]> record : records) {
           if (!inWindow(record, endOffsets, endInstant)) {
@@ -142,6 +156,10 @@ public final class Recorder {
           }
           timestampTypes.add(record.timestampType());
           sorter.add(toScenarioRecord(record));
+          long[] range =
+              ranges.computeIfAbsent(record.partition(), p -> new long[] {record.offset(), 0, 0});
+          range[1] = record.offset();
+          range[2]++;
           if (sorter.size() >= maxMessages) {
             break;
           }
@@ -164,13 +182,19 @@ public final class Recorder {
       if (timestampType.equals("Mixed")) {
         log.warn("Topic {} has records with different timestamp types: {}", topic, timestampTypes);
       }
+      Map<Integer, ScenarioHeader.OffsetRange> recorded = new java.util.TreeMap<>();
+      ranges.forEach(
+          (partition, r) ->
+              recorded.put(partition, new ScenarioHeader.OffsetRange(r[0], r[1], r[2])));
+      log.info("Recorded offset ranges by partition: {}", recorded);
       try (ScenarioWriter writer =
-          new ScenarioWriter(output, new ScenarioHeader(topic, timestampType, Instant.now()))) {
+          new ScenarioWriter(
+              output, new ScenarioHeader(topic, timestampType, Instant.now(), recorded))) {
         sorter.writeTo(writer);
         writer.commit();
         log.info(
             "Wrote {} messages to {} (timestamp type {})", writer.count(), output, timestampType);
-        return new Result(writer.count(), timestampType, stoppedEarly);
+        return new Result(output, writer.count(), timestampType, stoppedEarly, recorded);
       }
     }
   }
@@ -180,11 +204,20 @@ public final class Recorder {
     if (infos == null || infos.isEmpty()) {
       throw new IllegalStateException("Topic " + topic + " does not exist or has no partitions");
     }
-    List<TopicPartition> partitions = new ArrayList<>();
+    Set<Integer> existing = new java.util.TreeSet<>();
     for (PartitionInfo info : infos) {
-      partitions.add(new TopicPartition(info.topic(), info.partition()));
+      existing.add(info.partition());
+    }
+    List<TopicPartition> partitions = new ArrayList<>();
+    for (int partition : existing) {
+      partitions.add(new TopicPartition(topic, partition));
     }
     return partitions;
+  }
+
+  private Map<TopicPartition, Long> initialEndOffsets(
+      KafkaConsumer<byte[], byte[]> consumer, List<TopicPartition> partitions) {
+    return end instanceof EndPosition.Now ? consumer.endOffsets(partitions) : null;
   }
 
   private void seekToStart(
@@ -212,6 +245,10 @@ public final class Recorder {
         }
       }
     }
+  }
+
+  private static List<Integer> partitionNumbers(List<TopicPartition> partitions) {
+    return partitions.stream().map(TopicPartition::partition).toList();
   }
 
   private static boolean reachedEnd(
@@ -270,9 +307,45 @@ public final class Recorder {
   /**
    * Outcome of a recording.
    *
+   * @param output the scenario file written
    * @param messages records written to the scenario
    * @param timestampType timestamp type of the recorded records
    * @param stoppedEarly whether the recording was interrupted before the end of its window
+   * @param partitions the offset range read from each partition
    */
-  public record Result(long messages, String timestampType, boolean stoppedEarly) {}
+  public record Result(
+      Path output,
+      long messages,
+      String timestampType,
+      boolean stoppedEarly,
+      Map<Integer, ScenarioHeader.OffsetRange> partitions) {
+
+    public String toJson() {
+      StringBuilder ranges = new StringBuilder();
+      partitions.forEach(
+          (partition, r) -> {
+            if (ranges.length() > 0) {
+              ranges.append(", ");
+            }
+            ranges.append(
+                String.format(
+                    java.util.Locale.ROOT,
+                    "{\"partition\": %d, \"firstOffset\": %d, \"lastOffset\": %d,"
+                        + " \"messages\": %d}",
+                    partition,
+                    r.firstOffset(),
+                    r.lastOffset(),
+                    r.messages()));
+          });
+      return String.format(
+          java.util.Locale.ROOT,
+          "{\"output\": %s, \"messages\": %d, \"timestampType\": %s, \"stoppedEarly\": %s,"
+              + " \"offsetRanges\": [%s]}%n",
+          io.kreplay.util.Json.quote(output.toString()),
+          messages,
+          io.kreplay.util.Json.quote(timestampType),
+          stoppedEarly,
+          ranges);
+    }
+  }
 }

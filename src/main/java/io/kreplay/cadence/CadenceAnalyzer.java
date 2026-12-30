@@ -91,7 +91,7 @@ public final class CadenceAnalyzer {
           }
           types.add(record.timestampType());
           long scheduledMicros = ByteBuffer.wrap(scheduled.value()).getLong();
-          stats.add(scheduledMicros, record.timestamp() * 1_000 + 500);
+          stats.add(record.partition(), scheduledMicros, record.timestamp() * 1_000 + 500);
         }
       }
     }

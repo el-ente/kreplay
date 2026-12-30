@@ -18,11 +18,16 @@ import org.slf4j.LoggerFactory;
 import picocli.CommandLine.Command;
 import picocli.CommandLine.Mixin;
 import picocli.CommandLine.Option;
+import picocli.CommandLine.Spec;
 
 @Command(
     name = "replay",
     description = "Publish a scenario to a topic, preserving the original gaps between messages.")
 public final class ReplayCommand implements Callable<Integer> {
+  @Mixin OutputOptions format;
+
+  @Spec picocli.CommandLine.Model.CommandSpec spec;
+
   private static final Logger log = LoggerFactory.getLogger(ReplayCommand.class);
 
   @Mixin KafkaOptions kafka;
@@ -115,11 +120,13 @@ public final class ReplayCommand implements Callable<Integer> {
   int warmUpMessages;
 
   @Option(
-      names = "--prefetch",
-      defaultValue = "200000",
+      names = "--prefetch-memory",
+      defaultValue = "64m",
+      converter = SizeConverter.class,
       description =
-          "Decoded messages kept ready ahead of the scheduler. Default: ${DEFAULT-VALUE}.")
-  int prefetch;
+          "Memory for decoded messages kept ready ahead of the scheduler. Bounded in bytes, so"
+              + " large messages cannot exhaust the heap. Default: ${DEFAULT-VALUE}.")
+  long prefetchMemory;
 
   @Option(
       names = "--report-interval",
@@ -165,7 +172,7 @@ public final class ReplayCommand implements Callable<Integer> {
             spreadWithinMillisecond,
             spinThreshold.toNanos(),
             warmUp,
-            prefetch,
+            prefetchMemory,
             reportInterval);
     Replayer replayer = new Replayer(options);
     ReplayReport result;
@@ -174,6 +181,10 @@ public final class ReplayCommand implements Callable<Integer> {
       result = replayer.replay(input, sender);
     }
     log.info("{}", result.toText());
+    if (format.json) {
+      spec.commandLine().getOut().println(result.toJson().strip());
+      spec.commandLine().getOut().flush();
+    }
     if (report != null) {
       Path parent = report.toAbsolutePath().getParent();
       Files.createDirectories(parent);

@@ -7,12 +7,18 @@ import java.util.concurrent.Callable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import picocli.CommandLine.Command;
+import picocli.CommandLine.Mixin;
 import picocli.CommandLine.Option;
+import picocli.CommandLine.Spec;
 
 @Command(
     name = "generate",
     description = "Write a synthetic scenario with a known rate and optional bursts.")
 public final class GenerateCommand implements Callable<Integer> {
+  @Mixin OutputOptions format;
+
+  @Spec picocli.CommandLine.Model.CommandSpec spec;
+
   private static final Logger log = LoggerFactory.getLogger(GenerateCommand.class);
 
   @Option(
@@ -76,6 +82,13 @@ public final class GenerateCommand implements Callable<Integer> {
                 seed),
             output);
     log.info("Wrote {} messages to {}", count, output);
+    if (format.json) {
+      spec.commandLine()
+          .getOut()
+          .printf(
+              "{\"output\": %s, \"messages\": %d}%n",
+              io.kreplay.util.Json.quote(output.toString()), count);
+    }
     return count == 0 ? ExitCodes.EMPTY : ExitCodes.OK;
   }
 }

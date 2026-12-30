@@ -4,14 +4,56 @@ Records traffic from a Kafka topic and replays it preserving the original order 
 
 > Status: `record` and `replay` are implemented. `measure` is not built yet.
 
-## Quick start
+## Build the executable
 
-Requires Java 21. Build a runnable distribution:
+You need a JDK 21 (for example Eclipse Temurin 21). The repository includes the Gradle wrapper, so nothing else has to be installed. Running the full test suite also needs Docker, because the integration tests start real Kafka brokers.
 
 ```sh
+# Compile, check formatting and run unit and integration tests (needs Docker).
+./gradlew build
+
+# Package the distribution: build/distributions/kreplay-<version>.zip and .tar.
+./gradlew distZip distTar -PreleaseVersion=1.0.0
+
+# Or install it unpacked into build/install/kreplay, which is handy while developing.
 ./gradlew installDist
-alias kreplay=build/install/kreplay/bin/kreplay
 ```
+
+The distribution contains:
+
+```
+kreplay-1.0.0/
+  bin/kreplay        launcher for Linux and macOS
+  bin/kreplay.bat    launcher for Windows
+  lib/               kreplay and its dependencies
+  ext/               put extra JARs here (see "Connecting to any cluster")
+```
+
+To install it, unpack it anywhere and put `bin` on your `PATH`:
+
+```sh
+unzip build/distributions/kreplay-1.0.0.zip -d /opt
+export PATH="/opt/kreplay-1.0.0/bin:$PATH"
+kreplay --version
+```
+
+The target machine only needs a Java 21 runtime (`java` on the `PATH` or `JAVA_HOME` set). Without `-PreleaseVersion` the version is `0.1.0-SNAPSHOT`. Pushing a tag such as `v1.0.0` makes the `Release` workflow build the distribution and attach it to a GitHub release.
+
+JVM options go in `KREPLAY_OPTS` (or `JAVA_OPTS`). The launcher already uses generational ZGC. For precise replays, fix and pre-touch the heap, for example `KREPLAY_OPTS="-Xms1g -Xmx1g -XX:+AlwaysPreTouch"`; replaying needs a few hundred MB, mostly the `--prefetch-memory` buffer.
+
+## Use it from an AI agent
+
+kreplay is meant to be driven by agents as well as people. The repository ships an agent skill in `skill/kreplay/` that explains when and how to use each command, how to read the results and how to connect to secured clusters. Install it for Claude Code with:
+
+```sh
+./install.sh                    # for your user: ~/.claude/skills/kreplay
+./install.sh --project ~/my-app # for one project: ~/my-app/.claude/skills/kreplay
+./install.sh --dest DIR         # anywhere else: DIR/kreplay
+```
+
+Run it again after updating kreplay. The release zip contains `install.sh` and the skill too. Every command accepts `--json` and then prints a single JSON object on standard output, with logs on standard error; exit codes are listed under "Behaviour on errors".
+
+## Quick start
 
 Record a topic from its beginning up to its current end, then replay it at real speed:
 
@@ -27,6 +69,8 @@ Capture live traffic for five minutes instead:
 kreplay record -b localhost:9092 -t orders --from latest --for 5m -o live.krpl.gz
 ```
 
+A scenario file holds the exact recorded range, including the offsets read from each partition, so it can be replayed any number of times after the topic's retention has deleted the original messages.
+
 ### Commands
 
 | Command | What it does |
@@ -34,19 +78,96 @@ kreplay record -b localhost:9092 -t orders --from latest --for 5m -o live.krpl.g
 | `record` | Reads every partition of a topic within a window (`--from earliest\|latest\|<instant>`, `--to now\|<instant>` or `--for <duration>`) and writes the records sorted by timestamp. Large recordings are sorted on disk (`--sort-memory`). |
 | `replay` | Publishes a scenario to a topic on its original timeline, scaled by `--speed`, and reports the lag of every send. |
 | `generate` | Writes a synthetic scenario with a fixed rate and optional bursts, to test precision against a known cadence. |
-| `inspect` | Prints a scenario's source, timestamp type, size, span and peak rates. |
+| `inspect` | Prints a scenario's source, timestamp type, size, span, peak rates and the offset range recorded from each partition. |
 | `cadence` | Reads the topic a replay wrote to and compares when each record reached the broker with when it was scheduled. |
 
 Run `kreplay help <command>` for every option.
 
 ### Connecting to any cluster
 
-Kafka settings come from a standard client properties file (`--config client.properties`), single properties (`-X key=value`) and `--bootstrap-servers`, in increasing priority. Anything the Kafka client supports works, including SASL and TLS, with no special code. Keys and values are opaque bytes: nothing is deserialized and no Schema Registry is needed.
+kreplay assumes no particular cluster or security setup. Kafka settings are plain Kafka client properties, so anything the Kafka Java client supports works without special code. They come from, in increasing priority:
+
+1. a properties file: `-c client.properties`;
+2. environment variables named `KREPLAY_KAFKA_<PROPERTY>`, with dots written as underscores: `KREPLAY_KAFKA_SASL_MECHANISM=SCRAM-SHA-512` sets `sasl.mechanism`;
+3. single properties: `-X key=value`, repeatable;
+4. `-b host:port` for `bootstrap.servers`.
+
+Keys and values are opaque bytes: nothing is deserialized and no Schema Registry is needed.
+
+**Keeping secrets out of the file.** Kafka config providers are enabled by default, so any value can point to an environment variable (`${env:NAME}`), a key in a properties file (`${file:/path/secrets.properties:key}`) or a file in a directory (`${dir:/run/secrets:name}`, for example Kubernetes secrets):
+
+```properties
+sasl.jaas.config=org.apache.kafka.common.security.scram.ScramLoginModule required \
+  username="replayer" password="${env:KAFKA_PASSWORD}";
+ssl.keystore.password=${file:/etc/kreplay/secrets.properties:keystore.password}
+```
+
+Examples for each security setup (add `bootstrap.servers` to each):
+
+```properties
+# No security
+security.protocol=PLAINTEXT
+
+# TLS, server authentication only
+security.protocol=SSL
+ssl.truststore.location=/etc/kreplay/truststore.p12
+ssl.truststore.type=PKCS12
+ssl.truststore.password=${env:TRUSTSTORE_PASSWORD}
+
+# Mutual TLS: the truststore above plus a client certificate
+security.protocol=SSL
+ssl.keystore.location=/etc/kreplay/client.p12
+ssl.keystore.type=PKCS12
+ssl.keystore.password=${env:KEYSTORE_PASSWORD}
+ssl.key.password=${env:KEYSTORE_PASSWORD}
+
+# SASL/PLAIN (use SASL_SSL instead of SASL_PLAINTEXT when the listener uses TLS,
+# for example Confluent Cloud or Azure Event Hubs)
+security.protocol=SASL_SSL
+sasl.mechanism=PLAIN
+sasl.jaas.config=org.apache.kafka.common.security.plain.PlainLoginModule required \
+  username="${env:KAFKA_USER}" password="${env:KAFKA_PASSWORD}";
+
+# SASL/SCRAM (SCRAM-SHA-256 or SCRAM-SHA-512)
+security.protocol=SASL_SSL
+sasl.mechanism=SCRAM-SHA-512
+sasl.jaas.config=org.apache.kafka.common.security.scram.ScramLoginModule required \
+  username="${env:KAFKA_USER}" password="${env:KAFKA_PASSWORD}";
+
+# SASL/OAUTHBEARER with an OIDC provider (client credentials)
+security.protocol=SASL_SSL
+sasl.mechanism=OAUTHBEARER
+sasl.login.callback.handler.class=org.apache.kafka.common.security.oauthbearer.OAuthBearerLoginCallbackHandler
+sasl.oauthbearer.token.endpoint.url=https://idp.example.com/oauth2/token
+sasl.jaas.config=org.apache.kafka.common.security.oauthbearer.OAuthBearerLoginModule required \
+  clientId="${env:OAUTH_CLIENT_ID}" clientSecret="${env:OAUTH_CLIENT_SECRET}";
+
+# SASL/GSSAPI (Kerberos)
+security.protocol=SASL_SSL
+sasl.mechanism=GSSAPI
+sasl.kerberos.service.name=kafka
+sasl.jaas.config=com.sun.security.auth.module.Krb5LoginModule required \
+  useKeyTab=true storeKey=true keyTab="/etc/kreplay/kreplay.keytab" principal="kreplay@EXAMPLE.COM";
+```
+
+Kerberos also needs a `krb5.conf`: pass it with `KREPLAY_OPTS="-Djava.security.krb5.conf=/etc/krb5.conf"`.
+
+**Provider-specific login modules.** Some managed services need a JAR that is not part of the Kafka client, such as Amazon MSK IAM authentication. Put the JAR in the distribution's `ext/` directory (or list it in `KREPLAY_CLASSPATH`) and configure it as its documentation says, for example:
+
+```properties
+security.protocol=SASL_SSL
+sasl.mechanism=AWS_MSK_IAM
+sasl.jaas.config=software.amazon.msk.auth.iam.IAMLoginModule required;
+sasl.client.callback.handler.class=software.amazon.msk.auth.iam.IAMClientCallbackHandler
+```
+
+The integration tests run `replay`, `record` and `cadence` against a real broker over PLAINTEXT, TLS, mutual TLS, SASL/PLAIN, SCRAM-SHA-256, SCRAM-SHA-512 (with the password read from an environment variable), unsecured OAUTHBEARER and SASL_SSL with SCRAM. Kerberos, OIDC against a real identity provider and MSK IAM are not covered by tests, because they need external services.
 
 ### Replay options that matter for precision
 
 - `--warm-up-topic <topic>`: the first sends through a new producer take several milliseconds (class loading and JIT). Sending throwaway messages to a separate topic first keeps that out of the run. Never point it at the target topic.
 - `--dry-run`: runs the scheduler without a broker, to measure what the machine itself can do.
+- `--prefetch-memory` (default `64m`): memory for decoded messages kept ready ahead of the scheduler. It is bounded in bytes, so large messages cannot exhaust the heap.
 - `--report-interval 5m`: also reports lag and acknowledgement latency per window, to see whether precision drifts over a long run.
 - `--spread-within-ms`: spreads messages that share a timestamp across that millisecond instead of sending them back to back.
 - `--spin-threshold` (default `200us`): how long before each send the scheduler stops parking and spins.
@@ -63,11 +184,19 @@ A replay report has three timings, all from the JVM's monotonic clock (`System.n
 
 Each replayed record carries headers with its send time and scheduled time (epoch microseconds) and the run id (`--no-timing-headers` turns them off). `kreplay cadence -t <topic> --run <id>` uses them to measure the **arrival cadence**: for each record, the broker's append time minus the scheduled time. A constant delay does not change the cadence, so it reports the **jitter** (distance from the median delay) and the **interval error** (how much each gap between consecutive records was stretched or shrunk). The target topic needs `message.timestamp.type=LogAppendTime` so the record timestamp is the broker's arrival time; those timestamps have millisecond resolution, so single values are accurate to about ±0.5 ms. If kreplay and the broker run on different hosts, clock offset shifts the delay but not the jitter or the interval error.
 
-Exit codes: `0` success, `1` error, `2` invalid arguments, `3` some sends failed, `4` nothing recorded or generated.
+Exit codes: `0` success, `1` error, `2` invalid arguments, `3` some sends failed, `4` nothing recorded, generated or measured.
+
+### Behaviour on errors
+
+- **Authentication and permission errors** stop a replay immediately instead of counting a failure per message.
+- **Other send failures** (for example a record too large for the broker) are counted, the first ten are logged, and the exit code is `3`.
+- **Retention:** if the topic's retention deletes records while `record` is still reading them, it fails with a clear message instead of silently skipping them.
+- **Transactions:** `record` reads only committed messages by default (`isolation.level=read_committed`); override it with `-X isolation.level=read_uncommitted`.
+- **Ctrl+C or SIGTERM:** `record` writes what it has read so far; `replay` stops after the current message and flushes what was sent. A scenario file is only moved into place once it is complete.
 
 ### Scenario file format
 
-A binary file, gzip-compressed when the name ends in `.gz`: a header (source, timestamp type, creation time), then each record (timestamp, partition, offset, key, value, headers), then a trailer with the record count, so truncated files are detected. Files are written to a temporary name and moved into place only when complete.
+A binary file, gzip-compressed when the name ends in `.gz`: a header (source, timestamp type, creation time and the offset range read from each partition), then each record (timestamp, partition, offset, key, value, headers), then a trailer with the record count, so truncated files are detected. Files are written to a temporary name and moved into place only when complete.
 
 ## Architecture
 

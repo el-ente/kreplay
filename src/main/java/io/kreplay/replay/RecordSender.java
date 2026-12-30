@@ -25,6 +25,14 @@ public interface RecordSender extends AutoCloseable {
    */
   default void onAck(LongConsumer ackNanos) {}
 
+  /**
+   * An error after which sending cannot succeed, such as failed authentication or a missing
+   * permission, or {@code null}. The replay stops as soon as one is reported.
+   */
+  default Throwable fatalError() {
+    return null;
+  }
+
   /** Identifier stamped on every record of this run, or {@code null} if none. */
   default String runId() {
     return null;

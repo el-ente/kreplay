@@ -4,7 +4,7 @@ plugins {
 }
 
 group = "io.kreplay"
-version = "0.1.0-SNAPSHOT"
+version = (findProperty("releaseVersion") as String?) ?: "0.1.0-SNAPSHOT"
 
 allprojects {
     repositories { mavenCentral() }
@@ -20,12 +20,53 @@ dependencies {
     implementation(libs.slf4j.api)
     implementation(libs.hdrhistogram)
     runtimeOnly(libs.logback.classic)
+    // Needed by SASL/OAUTHBEARER (OIDC and unsecured tokens); kafka-clients leaves them out.
+    runtimeOnly(libs.jackson.databind)
+    runtimeOnly(libs.jose4j)
 }
 
 application {
     mainClass = "io.kreplay.Main"
     // Low-pause GC keeps JVM pauses out of the replay timeline.
     applicationDefaultJvmArgs = listOf("-XX:+UseZGC", "-XX:+ZGenerational")
+}
+
+tasks.jar {
+    manifest {
+        attributes(
+            "Implementation-Title" to "kreplay",
+            "Implementation-Version" to project.version,
+        )
+    }
+}
+
+// Let users add JARs (vendor SASL login modules, custom serdes) without rebuilding: everything in
+// the distribution's ext/ directory and anything in KREPLAY_CLASSPATH joins the classpath.
+tasks.named<CreateStartScripts>("startScripts") {
+    doLast {
+        unixScript.writeText(
+            unixScript.readText().replaceFirst(
+                Regex("(?m)^CLASSPATH=(.*)$"),
+                "CLASSPATH=$1:\\\$APP_HOME/ext/*\\\${KREPLAY_CLASSPATH:+:\\\$KREPLAY_CLASSPATH}",
+            ),
+        )
+        windowsScript.writeText(
+            windowsScript.readText().replaceFirst(
+                Regex("(?m)^set CLASSPATH=(.*)$"),
+                "set CLASSPATH=$1;%APP_HOME%\\\\ext\\\\*;%KREPLAY_CLASSPATH%",
+            ),
+        )
+    }
+}
+
+// Ship the agent skill and its installer with the distribution.
+distributions {
+    main {
+        contents {
+            from("skill") { into("skill") }
+            from("install.sh") { filePermissions { unix("rwxr-xr-x") } }
+        }
+    }
 }
 
 testing {
@@ -48,8 +89,15 @@ testing {
                 implementation(libs.testcontainers.junit)
                 runtimeOnly(libs.logback.classic)
             }
+            dependencies {
+                implementation("org.junit.jupiter:junit-jupiter-params")
+            }
             targets.all {
-                testTask.configure { shouldRunAfter(test) }
+                testTask.configure {
+                    shouldRunAfter(test)
+                    // Read through ${env:...} by the security integration test.
+                    environment("KREPLAY_IT_SCRAM_PASSWORD", "alice-secret")
+                }
             }
         }
     }

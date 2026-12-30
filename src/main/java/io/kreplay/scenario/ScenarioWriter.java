@@ -45,6 +45,13 @@ public final class ScenarioWriter implements Closeable {
       out.writeUTF(header.source());
       out.writeUTF(header.timestampType());
       out.writeLong(header.createdAt().toEpochMilli());
+      out.writeInt(header.partitions().size());
+      for (var entry : header.partitions().entrySet()) {
+        out.writeInt(entry.getKey());
+        out.writeLong(entry.getValue().firstOffset());
+        out.writeLong(entry.getValue().lastOffset());
+        out.writeLong(entry.getValue().messages());
+      }
     } catch (IOException | RuntimeException e) {
       raw.close();
       Files.deleteIfExists(temp);

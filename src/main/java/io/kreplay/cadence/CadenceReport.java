@@ -1,6 +1,7 @@
 package io.kreplay.cadence;
 
 import io.kreplay.replay.LatencyStats;
+import io.kreplay.util.Json;
 import java.util.Locale;
 
 /**
@@ -65,9 +66,9 @@ public record CadenceReport(
           "intervalErrorMicros": %s
         }
         """,
-        quote(topic),
-        runId == null ? "null" : quote(runId),
-        quote(arrivalClock),
+        Json.quote(topic),
+        runId == null ? "null" : Json.quote(runId),
+        Json.quote(arrivalClock),
         result.messages(),
         skipped,
         result.minDelayMicros(),
@@ -89,16 +90,5 @@ public record CadenceReport(
         s.p999Micros(),
         s.maxMicros(),
         s.withinOneMsPercent());
-  }
-
-  private static String quote(String value) {
-    StringBuilder sb = new StringBuilder("\"");
-    for (char c : value.toCharArray()) {
-      if (c == '"' || c == '\\') {
-        sb.append('\\');
-      }
-      sb.append(c < 0x20 ? ' ' : c);
-    }
-    return sb.append('"').toString();
   }
 }

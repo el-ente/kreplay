@@ -1,5 +1,6 @@
 package io.kreplay.scenario;
 
+import io.kreplay.util.Json;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.util.Locale;
@@ -69,7 +70,78 @@ public record ScenarioSummary(
     return span <= 0 ? messages : messages * 1000.0 / span;
   }
 
+  /** A JSON object with every field. */
+  public String toJson() {
+    StringBuilder ranges = new StringBuilder();
+    header
+        .partitions()
+        .forEach(
+            (partition, r) -> {
+              if (ranges.length() > 0) {
+                ranges.append(", ");
+              }
+              ranges.append(
+                  String.format(
+                      Locale.ROOT,
+                      "{\"partition\": %d, \"firstOffset\": %d, \"lastOffset\": %d,"
+                          + " \"messages\": %d}",
+                      partition,
+                      r.firstOffset(),
+                      r.lastOffset(),
+                      r.messages()));
+            });
+    return String.format(
+        Locale.ROOT,
+        """
+        {
+          "source": %s,
+          "timestampType": %s,
+          "createdAt": %s,
+          "messages": %d,
+          "bytes": %d,
+          "firstTimestamp": %d,
+          "lastTimestamp": %d,
+          "spanSeconds": %.3f,
+          "averagePerSecond": %.1f,
+          "peakPerSecond": %d,
+          "peakPerMillisecond": %d,
+          "partitionCount": %d,
+          "offsetRanges": [%s]
+        }
+        """,
+        Json.quote(header.source()),
+        Json.quote(header.timestampType()),
+        Json.quote(header.createdAt().toString()),
+        messages,
+        bytes,
+        firstTimestamp,
+        lastTimestamp,
+        (lastTimestamp - firstTimestamp) / 1000.0,
+        averagePerSecond(),
+        peakPerSecond,
+        peakPerMillisecond,
+        partitions,
+        ranges);
+  }
+
   public String toText() {
+    StringBuilder ranges = new StringBuilder();
+    header
+        .partitions()
+        .forEach(
+            (partition, r) ->
+                ranges.append(
+                    String.format(
+                        Locale.ROOT,
+                        "%n  partition %-5d offsets %d to %d (%d messages)",
+                        partition,
+                        r.firstOffset(),
+                        r.lastOffset(),
+                        r.messages())));
+    return summaryText() + ranges;
+  }
+
+  private String summaryText() {
     return String.format(
         Locale.ROOT,
         """

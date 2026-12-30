@@ -43,7 +43,7 @@ public final class Replayer {
   public ReplayReport replay(Path path, RecordSender sender)
       throws IOException, InterruptedException {
     try (ScenarioReader reader = new ScenarioReader(path);
-        PrefetchingSource source = new PrefetchingSource(reader, options.prefetchCapacity())) {
+        PrefetchingSource source = new PrefetchingSource(reader, options.prefetchBytes())) {
       String scenario = reader.header().source();
       source.start();
       source.awaitPrimed();
@@ -177,6 +177,10 @@ public final class Replayer {
     }
 
     private void send(ScenarioRecord record, long target) {
+      Throwable fatal = sender.fatalError();
+      if (fatal != null) {
+        throw new IllegalStateException("Stopping: " + fatal.getMessage(), fatal);
+      }
       waiter.waitUntil(target);
       long before = System.nanoTime();
       lag.record(before - target);

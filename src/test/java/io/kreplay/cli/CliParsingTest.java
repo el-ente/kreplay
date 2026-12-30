@@ -54,6 +54,7 @@ class CliParsingTest {
     Path config = dir.resolve("client.properties");
     Files.writeString(config, "bootstrap.servers=file:9092\nsecurity.protocol=SASL_SSL\nacks=1\n");
     KafkaOptions options = new KafkaOptions();
+    options.environment = java.util.Map.of();
     options.configFile = config;
     options.properties.put("acks", "all");
 
@@ -67,8 +68,26 @@ class CliParsingTest {
   }
 
   @Test
+  void readsPropertiesFromPrefixedEnvironmentVariables() throws Exception {
+    KafkaOptions options = new KafkaOptions();
+    options.environment =
+        java.util.Map.of(
+            "KREPLAY_KAFKA_BOOTSTRAP_SERVERS", "env:9092",
+            "KREPLAY_KAFKA_SASL_MECHANISM", "SCRAM-SHA-512",
+            "PATH", "/usr/bin");
+    options.properties.put("sasl.mechanism", "PLAIN");
+    Properties props = options.toProperties();
+    assertThat(props.getProperty("bootstrap.servers")).isEqualTo("env:9092");
+    assertThat(props.getProperty("sasl.mechanism")).isEqualTo("PLAIN");
+    assertThat(props.getProperty("path")).isNull();
+    assertThat(props.getProperty("config.providers")).contains("env");
+  }
+
+  @Test
   void requiresBootstrapServers() {
-    assertThatThrownBy(() -> new KafkaOptions().toProperties())
+    KafkaOptions options = new KafkaOptions();
+    options.environment = java.util.Map.of();
+    assertThatThrownBy(options::toProperties)
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessageContaining("bootstrap");
   }

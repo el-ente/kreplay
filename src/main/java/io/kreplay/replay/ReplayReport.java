@@ -1,5 +1,6 @@
 package io.kreplay.replay;
 
+import io.kreplay.util.Json;
 import java.time.Duration;
 import java.util.List;
 import java.util.Locale;
@@ -165,8 +166,8 @@ public record ReplayReport(
           "environment": {"javaVersion": %s, "availableProcessors": %d, "os": %s}
         }
         """,
-        runId == null ? "null" : quote(runId),
-        quote(scenario),
+        runId == null ? "null" : Json.quote(runId),
+        Json.quote(scenario),
         trim(speed),
         messages,
         failures,
@@ -180,16 +181,16 @@ public record ReplayReport(
         stopped,
         String.join(", ", gc.stream().map(ReplayReport::json).toList()),
         String.join(", ", windows.stream().map(ReplayReport::json).toList()),
-        quote(System.getProperty("java.version")),
+        Json.quote(System.getProperty("java.version")),
         Runtime.getRuntime().availableProcessors(),
-        quote(System.getProperty("os.name") + " " + System.getProperty("os.arch")));
+        Json.quote(System.getProperty("os.name") + " " + System.getProperty("os.arch")));
   }
 
   private static String json(GcActivity g) {
     return String.format(
         Locale.ROOT,
         "{\"collector\": %s, \"count\": %d, \"totalMillis\": %d, \"maxMillis\": %d}",
-        quote(g.collector()),
+        Json.quote(g.collector()),
         g.count(),
         g.totalMillis(),
         g.maxMillis());
@@ -223,26 +224,5 @@ public record ReplayReport(
 
   private static String trim(double value) {
     return value == Math.rint(value) ? Long.toString((long) value) : Double.toString(value);
-  }
-
-  static String quote(String value) {
-    StringBuilder sb = new StringBuilder(value.length() + 2).append('"');
-    for (char c : value.toCharArray()) {
-      switch (c) {
-        case '"' -> sb.append("\\\"");
-        case '\\' -> sb.append("\\\\");
-        case '\n' -> sb.append("\\n");
-        case '\r' -> sb.append("\\r");
-        case '\t' -> sb.append("\\t");
-        default -> {
-          if (c < 0x20) {
-            sb.append(String.format(Locale.ROOT, "\\u%04x", (int) c));
-          } else {
-            sb.append(c);
-          }
-        }
-      }
-    }
-    return sb.append('"').toString();
   }
 }

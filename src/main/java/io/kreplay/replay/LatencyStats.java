@@ -16,6 +16,11 @@ public final class LatencyStats {
     histogram.recordValue(clamp(nanos));
   }
 
+  /** Records the same duration {@code count} times. */
+  public void record(long nanos, long count) {
+    histogram.recordValueWithCount(clamp(nanos), count);
+  }
+
   static long clamp(long nanos) {
     return Math.min(Math.max(nanos, 0), MAX_TRACKABLE_NANOS);
   }

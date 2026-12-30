@@ -32,8 +32,16 @@ public final class Main {
     System.exit(run(args));
   }
 
+  /** Kafka only resolves config providers listed in this system property. */
+  static final String ALLOWED_CONFIG_PROVIDERS = "org.apache.kafka.automatic.config.providers";
+
   /** Runs the CLI and returns the exit code, without exiting the JVM. */
   public static int run(String... args) {
+    if (System.getProperty(ALLOWED_CONFIG_PROVIDERS) == null) {
+      System.setProperty(
+          ALLOWED_CONFIG_PROVIDERS,
+          String.join(",", io.kreplay.cli.KafkaOptions.configProviderClasses()));
+    }
     CommandLine cli = new CommandLine(new Main());
     cli.setCaseInsensitiveEnumValuesAllowed(true);
     cli.setExitCodeExceptionMapper(e -> ExitCodes.ERROR);

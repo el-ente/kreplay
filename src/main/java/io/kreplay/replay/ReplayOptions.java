@@ -11,7 +11,7 @@ import java.util.Objects;
  *     millisecond instead of sending them back to back
  * @param spinThresholdNanos how long before each deadline the scheduler stops parking and spins
  * @param warmUp how long to exercise the scheduler before the timed run, so the JIT has compiled it
- * @param prefetchCapacity how many decoded records to keep ready ahead of the scheduler
+ * @param prefetchBytes approximate memory for decoded records kept ready ahead of the scheduler
  * @param reportInterval summarize lag per window of this length; {@link Duration#ZERO} for none
  */
 public record ReplayOptions(
@@ -19,7 +19,7 @@ public record ReplayOptions(
     boolean spreadWithinMillisecond,
     long spinThresholdNanos,
     Duration warmUp,
-    int prefetchCapacity,
+    long prefetchBytes,
     Duration reportInterval) {
 
   public ReplayOptions {
@@ -33,8 +33,8 @@ public record ReplayOptions(
     if (warmUp.isNegative()) {
       throw new IllegalArgumentException("warm-up must not be negative");
     }
-    if (prefetchCapacity < 1) {
-      throw new IllegalArgumentException("prefetch capacity must be at least 1");
+    if (prefetchBytes < 1) {
+      throw new IllegalArgumentException("prefetch memory must be positive");
     }
     Objects.requireNonNull(reportInterval, "reportInterval");
     if (reportInterval.isNegative()) {
@@ -48,7 +48,7 @@ public record ReplayOptions(
         false,
         PreciseWaiter.DEFAULT_SPIN_THRESHOLD_NANOS,
         Duration.ofSeconds(2),
-        200_000,
+        64L << 20,
         Duration.ZERO);
   }
 }

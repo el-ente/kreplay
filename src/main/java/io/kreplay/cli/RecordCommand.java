@@ -11,11 +11,16 @@ import picocli.CommandLine.ArgGroup;
 import picocli.CommandLine.Command;
 import picocli.CommandLine.Mixin;
 import picocli.CommandLine.Option;
+import picocli.CommandLine.Spec;
 
 @Command(
     name = "record",
     description = "Read a topic within a window and write it, sorted by timestamp, to a scenario.")
 public final class RecordCommand implements Callable<Integer> {
+  @Mixin OutputOptions format;
+
+  @Spec picocli.CommandLine.Model.CommandSpec spec;
+
   @Mixin KafkaOptions kafka;
 
   @Option(
@@ -87,6 +92,10 @@ public final class RecordCommand implements Callable<Integer> {
             tempDir == null ? Path.of(System.getProperty("java.io.tmpdir")) : tempDir);
     try (GracefulShutdown shutdown = new GracefulShutdown(recorder::requestStop)) {
       Recorder.Result result = recorder.record(output);
+      if (format.json) {
+        spec.commandLine().getOut().println(result.toJson().strip());
+        spec.commandLine().getOut().flush();
+      }
       return result.messages() == 0 ? ExitCodes.EMPTY : ExitCodes.OK;
     }
   }

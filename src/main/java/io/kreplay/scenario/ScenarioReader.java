@@ -8,6 +8,8 @@ import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
+import java.util.Map;
+import java.util.TreeMap;
 import java.util.zip.GZIPInputStream;
 
 /** Reads a scenario file written by {@link ScenarioWriter}, one record at a time. */
@@ -31,11 +33,33 @@ public final class ScenarioReader implements Closeable {
         throw new IOException(path + " is not a kreplay scenario file");
       }
       int version = in.readInt();
-      if (version != ScenarioFormat.VERSION) {
-        throw new IOException("Unsupported scenario version " + version + " in " + path);
+      if (version < ScenarioFormat.MIN_VERSION || version > ScenarioFormat.VERSION) {
+        throw new IOException(
+            "Unsupported scenario version "
+                + version
+                + " in "
+                + path
+                + "; this kreplay reads versions "
+                + ScenarioFormat.MIN_VERSION
+                + " to "
+                + ScenarioFormat.VERSION);
       }
-      this.header =
-          new ScenarioHeader(in.readUTF(), in.readUTF(), Instant.ofEpochMilli(in.readLong()));
+      String source = in.readUTF();
+      String timestampType = in.readUTF();
+      Instant createdAt = Instant.ofEpochMilli(in.readLong());
+      Map<Integer, ScenarioHeader.OffsetRange> partitions = new TreeMap<>();
+      if (version >= 2) {
+        int count = in.readInt();
+        if (count < 0) {
+          throw new IOException("Corrupt scenario: negative partition count " + count);
+        }
+        for (int i = 0; i < count; i++) {
+          partitions.put(
+              in.readInt(),
+              new ScenarioHeader.OffsetRange(in.readLong(), in.readLong(), in.readLong()));
+        }
+      }
+      this.header = new ScenarioHeader(source, timestampType, createdAt, partitions);
     } catch (IOException | RuntimeException e) {
       raw.close();
       throw e;
