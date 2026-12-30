@@ -12,8 +12,9 @@ kreplay records Kafka topics into scenario files and replays them with the origi
 
 - JDK 21. Use the wrapper: `./gradlew spotlessApply build` formats the code, compiles, and runs unit and integration tests. Integration tests start Kafka with Testcontainers, so they need Docker.
 - `./gradlew test` runs only unit tests; `./gradlew integrationTest --tests '<class>'` runs one integration test class.
-- `./gradlew installDist` builds `build/install/kreplay/bin/kreplay`; `./gradlew distZip -PreleaseVersion=X.Y.Z` builds the release zip.
-- CI (`.github/workflows/ci.yml`) runs `spotlessCheck build`. `Benchmark` and `Long benchmark` measure replay precision on GitHub runners; `Release` publishes the zip for a `v*` tag.
+- `./gradlew installDist` builds `build/install/kreplay/bin/kreplay` for development.
+- Release formats: `./gradlew platformDistTar` (archive with a jlink runtime for the build machine's platform; needs a JDK with `jmods`) and `./gradlew shadowJar` (all-in-one JAR). `./gradlew platformDistTest` runs the security integration tests against the unpacked archive; `scripts/smoke-test.sh` checks a launcher without Kafka. When code starts using a JDK module that is not in `runtimeModules` in `build.gradle.kts`, add it there.
+- CI (`.github/workflows/ci.yml`) runs the build, the Linux archive tests and the JAR smoke test. `Release` builds Linux and macOS archives (x64 and ARM) and the JAR, and publishes them for a `v*` tag. `Benchmark` and `Long benchmark` measure replay precision on GitHub runners.
 
 ## Conventions
 

@@ -20,20 +20,27 @@ jobs:
           java-version: "21"
       - uses: gradle/actions/setup-gradle@v5
       - name: Check formatting, compile, run unit and integration tests, package
-        run: ./gradlew spotlessCheck build distZip
+        run: ./gradlew spotlessCheck build shadowJar platformDistTar
+      - name: Security tests against the Linux archive with its bundled runtime
+        run: ./gradlew platformDistTest
+      - name: Smoke test the all-in-one JAR
+        run: scripts/smoke-test.sh java -jar build/libs/kreplay-*-all.jar
       - name: Check the agent skill installer
         run: |
           dest="$(mktemp -d)"
           ./install.sh --dest "$dest"
           test -f "$dest/kreplay/SKILL.md"
-          unzip -q build/distributions/*.zip -d "$dest/dist"
+          mkdir -p "$dest/dist"
+          tar xzf build/distributions/kreplay-*-linux-x64.tar.gz -C "$dest/dist"
           "$dest"/dist/*/install.sh --dest "$dest/from-zip"
           test -f "$dest/from-zip/kreplay/reference/security.md"
       - name: Upload the distribution
         uses: actions/upload-artifact@v5
         with:
           name: kreplay-distribution
-          path: build/distributions/*.zip
+          path: |
+            build/distributions/kreplay-*-linux-x64.tar.gz
+            build/libs/kreplay-*-all.jar
       - name: Upload test reports
         if: failure()
         uses: actions/upload-artifact@v5

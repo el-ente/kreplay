@@ -31,7 +31,8 @@ class SecurityModesIT {
   static void start() throws Exception {
     kafka = new SecureKafka(dir);
     scenario = dir.resolve("scenario.krpl");
-    assertThat(Main.run("generate", "-o", scenario.toString(), "--rate", "300", "--duration", "1s"))
+    assertThat(
+            Kreplay.run("generate", "-o", scenario.toString(), "--rate", "300", "--duration", "1s"))
         .isZero();
   }
 
@@ -62,7 +63,7 @@ class SecurityModesIT {
     Path recorded = dir.resolve("recorded-" + mode + ".krpl");
 
     assertThat(
-            Main.run(
+            Kreplay.run(
                 "replay",
                 "-c",
                 config.toString(),
@@ -82,12 +83,13 @@ class SecurityModesIT {
     assertThat(json).contains("\"failures\": 0");
     String runId = json.replaceAll("(?s).*\"runId\": \"([^\"]+)\".*", "$1");
 
-    assertThat(Main.run("record", "-c", config.toString(), "-t", topic, "-o", recorded.toString()))
+    assertThat(
+            Kreplay.run("record", "-c", config.toString(), "-t", topic, "-o", recorded.toString()))
         .as("record over %s", mode)
         .isZero();
     assertThat(ScenarioSummary.of(recorded).messages()).isEqualTo(sent);
 
-    assertThat(Main.run("cadence", "-c", config.toString(), "-t", topic, "--run", runId))
+    assertThat(Kreplay.run("cadence", "-c", config.toString(), "-t", topic, "--run", runId))
         .as("cadence over %s", mode)
         .isZero();
   }
@@ -106,7 +108,7 @@ class SecurityModesIT {
             jaas("org.apache.kafka.common.security.scram.ScramLoginModule", "wrong")));
     long start = System.nanoTime();
     assertThat(
-            Main.run(
+            Kreplay.run(
                 "replay",
                 "-c",
                 config.toString(),

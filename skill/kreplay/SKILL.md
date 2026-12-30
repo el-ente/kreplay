@@ -9,8 +9,8 @@ description: Record the traffic of a Kafka topic into a file and replay it later
 
 ## Before you start
 
-1. Check that it is installed: `kreplay --version`. It needs a Java 21 runtime.
-2. If it is missing, build it from the kreplay repository with `./gradlew installDist` and run `build/install/kreplay/bin/kreplay`, or unpack a release zip and put its `bin` directory on the `PATH`. The repository README has the details.
+1. Check that it is installed: `kreplay --version`.
+2. If it is missing, ask the user before installing anything. The usual install is a release archive for the machine (`kreplay-<version>-<os>-<arch>.tar.gz`, for `linux-x64`, `linux-aarch64`, `macos-x64` or `macos-aarch64`): it bundles its own Java runtime, so unpack it and put its `bin` directory on the `PATH`. Where Java 21 is installed, the all-in-one JAR also works: `java -XX:+UseZGC -XX:+ZGenerational -jar kreplay-<version>-all.jar ...`. From the kreplay repository, `./gradlew installDist` builds `build/install/kreplay/bin/kreplay`. The repository README has the details.
 3. Always pass `--json`. The command then prints one JSON object on standard output; logs go to standard error. Parse the JSON instead of the log text.
 
 ## Safety rules

@@ -2,44 +2,79 @@
 
 Records traffic from a Kafka topic and replays it preserving the original order and the time gaps between messages. Built to benchmark services that consume from a topic and write to an output topic: change the implementation, replay the exact same traffic, and compare numbers.
 
-> Status: `record` and `replay` are implemented. `measure` is not built yet.
+## Get kreplay
 
-## Build the executable
+kreplay comes in two forms:
 
-You need a JDK 21 (for example Eclipse Temurin 21). The repository includes the Gradle wrapper, so nothing else has to be installed. Running the full test suite also needs Docker, because the integration tests start real Kafka brokers.
+| Form | File | Needs |
+|---|---|---|
+| Archive with its own Java runtime (recommended) | `kreplay-<version>-<os>-<arch>.tar.gz` for `linux-x64`, `linux-aarch64`, `macos-x64` and `macos-aarch64` | Nothing: the archive bundles a trimmed Java runtime |
+| All-in-one JAR | `kreplay-<version>-all.jar` | Java 21 or later, on any system Java runs on |
+
+Windows is not supported by the archives. The JAR runs anywhere Java 21 runs, Windows included, or use the Linux archive under WSL.
+
+### Download a build
+
+- **Releases:** pushing a tag such as `v1.0.0` runs the `Release` workflow, which builds every file above, tests it and attaches it to the GitHub release for that tag, with a `SHA256SUMS` file. Download them from the repository's Releases page.
+- **Any commit:** the `CI` workflow keeps the Linux x64 archive and the JAR of every run as the `kreplay-distribution` artifact, on the run's page under Actions. The `Release` workflow can also be run by hand (Actions, Release, Run workflow) or by pushing a `package-test/<name>` branch; it then builds all four platforms and keeps them as artifacts without publishing a release.
+
+### Install
+
+Archive: unpack it anywhere and put its `bin` directory on the `PATH`.
+
+```sh
+tar xzf kreplay-1.0.0-linux-x64.tar.gz -C /opt
+export PATH="/opt/kreplay-1.0.0-linux-x64/bin:$PATH"
+kreplay --version
+```
+
+On macOS, a file downloaded with a browser is quarantined and the bundled runtime will not start. Clear the flag once after unpacking: `xattr -dr com.apple.quarantine /opt/kreplay-1.0.0-macos-aarch64`. Files downloaded with `curl` or `gh` are not quarantined.
+
+JAR: run it with Java 21 or later. Pass the same JVM options the launcher uses:
+
+```sh
+java -XX:+UseZGC -XX:+ZGenerational -jar kreplay-1.0.0-all.jar --version
+```
+
+To load extra JARs (see "Connecting to any cluster") with the all-in-one JAR, use the class path instead of `-jar`: `java -XX:+UseZGC -XX:+ZGenerational -cp "kreplay-1.0.0-all.jar:ext/*" io.kreplay.Main ...`.
+
+The archive contains:
+
+```
+kreplay-1.0.0-linux-x64/
+  bin/kreplay        launcher; uses runtime/ and ignores any other Java
+  runtime/           Java 21 runtime trimmed with jlink (about 60 MB)
+  lib/               kreplay and its dependencies
+  ext/               put extra JARs here (see "Connecting to any cluster")
+  skill/, install.sh the agent skill and its installer (see "Use it from an AI agent")
+```
+
+### Build it yourself
+
+You need a JDK 21 that includes its `jmods` directory, such as Eclipse Temurin 21 (some Linux packages leave `jmods` out; jlink needs them). The repository includes the Gradle wrapper, so nothing else has to be installed. The integration tests also need Docker, because they start real Kafka brokers.
 
 ```sh
 # Compile, check formatting and run unit and integration tests (needs Docker).
 ./gradlew build
 
-# Package the distribution: build/distributions/kreplay-<version>.zip and .tar.
-./gradlew distZip distTar -PreleaseVersion=1.0.0
+# Archive with a bundled runtime for the machine you build on:
+# build/distributions/kreplay-1.0.0-<os>-<arch>.tar.gz
+./gradlew platformDistTar -PreleaseVersion=1.0.0
 
-# Or install it unpacked into build/install/kreplay, which is handy while developing.
-./gradlew installDist
+# All-in-one JAR: build/libs/kreplay-1.0.0-all.jar
+./gradlew shadowJar -PreleaseVersion=1.0.0
+
+# Optional checks of what you built.
+./gradlew platformDistTest                        # security tests against the archive (needs Docker)
+scripts/smoke-test.sh java -jar build/libs/kreplay-*-all.jar
+
+# While developing: an unpacked copy that uses the Java on your PATH.
+./gradlew installDist   # then run build/install/kreplay/bin/kreplay
 ```
 
-The distribution contains:
+jlink can only build a runtime for the platform it runs on, so each archive is built on its own operating system and processor; the `Release` workflow does this on GitHub runners for all four. Without `-PreleaseVersion` the version is `0.1.0-SNAPSHOT`.
 
-```
-kreplay-1.0.0/
-  bin/kreplay        launcher for Linux and macOS
-  bin/kreplay.bat    launcher for Windows
-  lib/               kreplay and its dependencies
-  ext/               put extra JARs here (see "Connecting to any cluster")
-```
-
-To install it, unpack it anywhere and put `bin` on your `PATH`:
-
-```sh
-unzip build/distributions/kreplay-1.0.0.zip -d /opt
-export PATH="/opt/kreplay-1.0.0/bin:$PATH"
-kreplay --version
-```
-
-The target machine only needs a Java 21 runtime (`java` on the `PATH` or `JAVA_HOME` set). Without `-PreleaseVersion` the version is `0.1.0-SNAPSHOT`. Pushing a tag such as `v1.0.0` makes the `Release` workflow build the distribution and attach it to a GitHub release.
-
-JVM options go in `KREPLAY_OPTS` (or `JAVA_OPTS`). The launcher already uses generational ZGC. For precise replays, fix and pre-touch the heap, for example `KREPLAY_OPTS="-Xms1g -Xmx1g -XX:+AlwaysPreTouch"`; replaying needs a few hundred MB, mostly the `--prefetch-memory` buffer.
+JVM options go in `KREPLAY_OPTS` (or `JAVA_OPTS`) when you use the launcher. It already uses generational ZGC. For precise replays, fix and pre-touch the heap, for example `KREPLAY_OPTS="-Xms1g -Xmx1g -XX:+AlwaysPreTouch"`; replaying needs a few hundred MB, mostly the `--prefetch-memory` buffer.
 
 ## Use it from an AI agent
 
@@ -51,7 +86,7 @@ kreplay is meant to be driven by agents as well as people. The repository ships 
 ./install.sh --dest DIR         # anywhere else: DIR/kreplay
 ```
 
-Run it again after updating kreplay. The release zip contains `install.sh` and the skill too. Every command accepts `--json` and then prints a single JSON object on standard output, with logs on standard error; exit codes are listed under "Behaviour on errors".
+Run it again after updating kreplay. Every archive contains `install.sh` and the skill, and each release also has them on their own as `kreplay-<version>-skill.tar.gz`, for people who use the JAR. Every command accepts `--json` and then prints a single JSON object on standard output, with logs on standard error; exit codes are listed under "Behaviour on errors".
 
 ## Quick start
 
