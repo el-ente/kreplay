@@ -1,0 +1,109 @@
+name: Release
+
+# Builds kreplay for every supported platform:
+# - kreplay-<version>-<os>-<arch>.tar.gz: launcher plus a trimmed Java runtime made with jlink,
+#   for Linux and macOS on x64 and ARM. Nothing else needs to be installed.
+# - kreplay-<version>-all.jar: one JAR with every dependency, for any machine with Java 21.
+# - kreplay-<version>-skill.tar.gz: the agent skill and its installer.
+# A version tag (v1.2.3) publishes them as a GitHub release. A push to a package-test/* branch
+# or a manual run only builds and tests them, and keeps them as workflow artifacts.
+on:
+  push:
+    tags: ["v*"]
+    branches: ["package-test/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  platform:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, platform: linux-x64, kafka-tests: true }
+          - { runner: ubuntu-24.04-arm, platform: linux-aarch64, kafka-tests: true }
+          - { runner: macos-15-intel, platform: macos-x64, kafka-tests: false }
+          - { runner: macos-15, platform: macos-aarch64, kafka-tests: false }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: gradle/actions/setup-gradle@v5
+      - name: Choose the version
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+          else
+            echo "VERSION=0.0.0-test" >> "$GITHUB_ENV"
+          fi
+      - name: Package with a bundled runtime
+        run: ./gradlew platformDistTar -PreleaseVersion="$VERSION"
+      - name: Check the archive name matches the platform
+        run: test -f "build/distributions/kreplay-$VERSION-${{ matrix.platform }}.tar.gz"
+      - name: Smoke test without any Java installed
+        run: |
+          mkdir -p unpacked
+          tar xzf "build/distributions/kreplay-$VERSION-${{ matrix.platform }}.tar.gz" -C unpacked
+          env -u JAVA_HOME PATH=/usr/bin:/bin \
+            scripts/smoke-test.sh "unpacked/kreplay-$VERSION-${{ matrix.platform }}/bin/kreplay"
+      - name: Security tests against the packaged program (needs Docker)
+        if: matrix.kafka-tests
+        run: ./gradlew platformDistTest -PreleaseVersion="$VERSION"
+      - uses: actions/upload-artifact@v5
+        with:
+          name: kreplay-${{ matrix.platform }}
+          path: build/distributions/kreplay-*-${{ matrix.platform }}.tar.gz
+
+  jar:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: gradle/actions/setup-gradle@v5
+      - name: Choose the version
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+          else
+            echo "VERSION=0.0.0-test" >> "$GITHUB_ENV"
+          fi
+      - name: Test and package
+        run: ./gradlew spotlessCheck build shadowJar skillTar -PreleaseVersion="$VERSION"
+      - name: Smoke test the JAR
+        run: scripts/smoke-test.sh java -jar "build/libs/kreplay-$VERSION-all.jar"
+      - uses: actions/upload-artifact@v5
+        with:
+          name: kreplay-jar
+          path: |
+            build/libs/kreplay-*-all.jar
+            build/distributions/kreplay-*-skill.tar.gz
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: [platform, jar]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          path: assets
+          merge-multiple: true
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          find assets -type f | sort
+          (cd assets && sha256sum $(find . -type f -printf '%P\n' | sort) > SHA256SUMS)
+          gh release create "$GITHUB_REF_NAME" $(find assets -type f) \
+            --repo "$GITHUB_REPOSITORY" --title "kreplay ${GITHUB_REF_NAME#v}" --generate-notes

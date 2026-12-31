@@ -1,0 +1,9 @@
+.gradle/
+build/
+bench/build/
+*.krpl
+*.krpl.gz
+results/
+.idea/
+*.iml
+.DS_Store

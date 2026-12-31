@@ -1,0 +1,93 @@
+name: Benchmark
+
+# Measures replay precision on a GitHub-hosted runner: synthetic scenarios at several rates, plus
+# real Binance market data captured into a local Kafka topic, recorded and replayed.
+on:
+  workflow_dispatch:
+    inputs:
+      capture:
+        description: How long to capture Binance traffic (ISO-8601)
+        default: PT5M
+      duration:
+        description: Length of each synthetic scenario
+        default: 30s
+  pull_request:
+    paths:
+      - "src/main/**"
+      - "bench/**"
+      - ".github/workflows/benchmark.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  benchmark:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      CAPTURE: ${{ inputs.capture || 'PT3M' }}
+      BENCH_DURATION: ${{ inputs.duration || '30s' }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: gradle/actions/setup-gradle@v5
+      - name: Build
+        run: ./gradlew installDist :bench:installDist
+
+      - name: Start Kafka
+        run: bench/start-kafka.sh binance-trades:3
+
+      - name: Capture Binance trades into Kafka
+        id: capture
+        continue-on-error: true
+        run: |
+          bench/build/install/binance-feed/bin/binance-feed \
+            -b localhost:9092 -t binance-trades --duration "$CAPTURE" \
+            --url wss://data-stream.binance.vision/stream \
+            --url wss://stream.binance.us:9443/stream
+
+      - name: Record the captured topic with kreplay
+        id: record
+        if: steps.capture.outcome == 'success'
+        continue-on-error: true
+        run: |
+          mkdir -p results
+          build/install/kreplay/bin/kreplay record -b localhost:9092 -t binance-trades \
+            -o results/binance.krpl.gz --from earliest --to now
+
+      - name: Run benchmarks
+        run: |
+          scenarios=()
+          if [[ "${{ steps.record.outcome }}" == "success" ]]; then
+            scenarios+=(results/binance.krpl.gz)
+          else
+            echo "::warning title=Binance::No Binance recording; running synthetic scenarios only"
+          fi
+          bench/run-benchmarks.sh localhost:9092 results "${scenarios[@]}"
+
+      - name: Summarize
+        if: always()
+        run: |
+          {
+            echo "## kreplay replay precision"
+            echo
+            python3 bench/summarize.py results --annotations
+            if [[ -f results/binance.inspect.txt ]]; then
+              echo
+              echo '```'
+              cat results/binance.inspect.txt
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [[ -f results/binance.inspect.txt ]]; then
+            echo "::notice title=Binance scenario::$(tr -s ' \n' ' ' < results/binance.inspect.txt)"
+          fi
+
+      - uses: actions/upload-artifact@v5
+        if: always()
+        with:
+          name: benchmark-results
+          path: results/
