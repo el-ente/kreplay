@@ -91,4 +91,59 @@ class CliParsingTest {
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessageContaining("bootstrap");
   }
+
+  @Test
+  void invalidArgumentsExitWithUsage() {
+    assertThat(io.kreplay.Main.run("replay", "--no-such-option")).isEqualTo(ExitCodes.USAGE);
+    assertThat(io.kreplay.Main.run("record", "-o", "x.krpl")).isEqualTo(ExitCodes.USAGE);
+  }
+
+  @Test
+  void recordAcceptsRepeatedAndCommaSeparatedTopics() {
+    RecordCommand command = new RecordCommand();
+    new CommandLine(command).parseArgs("-b", "x:9092", "-o", "s.krpl", "-t", "a,b", "-t", "c");
+    assertThat(command.topics).containsExactly("a", "b", "c");
+  }
+
+  @Test
+  void replayParsesTopicMaps() {
+    ReplayCommand command = new ReplayCommand();
+    new CommandLine(command)
+        .parseArgs("-i", "s.krpl", "--topic-map", "a=x,b=y", "--topic-map", "c=z");
+    assertThat(command.topicMap)
+        .containsExactly(
+            java.util.Map.entry("a", "x"),
+            java.util.Map.entry("b", "y"),
+            java.util.Map.entry("c", "z"));
+  }
+
+  @Test
+  void replayRejectsTargetsThatDoNotCoverTheScenarioAsInvalidArguments() throws Exception {
+    Path file = dir.resolve("multi.krpl");
+    io.kreplay.scenario.ScenarioHeader header =
+        new io.kreplay.scenario.ScenarioHeader(
+            "orders,payments",
+            "CreateTime",
+            Instant.now(),
+            java.util.List.of(
+                new io.kreplay.scenario.ScenarioHeader.Topic(
+                    "orders", "CreateTime", java.util.Map.of()),
+                new io.kreplay.scenario.ScenarioHeader.Topic(
+                    "payments", "CreateTime", java.util.Map.of())));
+    try (var writer = new io.kreplay.scenario.ScenarioWriter(file, header)) {
+      writer.commit();
+    }
+    String in = file.toString();
+    assertThat(io.kreplay.Main.run("replay", "-b", "x:1", "-i", in, "-t", "t"))
+        .isEqualTo(ExitCodes.USAGE);
+    assertThat(io.kreplay.Main.run("replay", "-b", "x:1", "-i", in, "--topic-map", "orders=o"))
+        .isEqualTo(ExitCodes.USAGE);
+    assertThat(
+            io.kreplay.Main.run(
+                "replay", "-b", "x:1", "-i", in, "--keep-topic-names", "--warm-up-topic", "orders"))
+        .isEqualTo(ExitCodes.USAGE);
+    // A dry run needs no targets.
+    assertThat(io.kreplay.Main.run("replay", "-i", in, "--dry-run", "--warm-up", "0s"))
+        .isEqualTo(ExitCodes.OK);
+  }
 }

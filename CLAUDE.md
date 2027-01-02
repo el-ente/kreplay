@@ -1,6 +1,6 @@
 # kreplay: notes for agents working on this repository
 
-kreplay records Kafka topics into scenario files and replays them with the original timing. It is a general-purpose, production tool: it must work with any cluster, any security setup and any message format, and it is meant to be used by people and by AI agents.
+kreplay records Kafka topics into scenario files and replays them with the original timing. One scenario can hold several topics on a single timeline; replay sends each record to the target of its topic (`TopicRouting`). It is a general-purpose, production tool: it must work with any cluster, any security setup and any message format, and it is meant to be used by people and by AI agents.
 
 ## Rule: keep the agent skill in step with the program
 
@@ -23,4 +23,4 @@ kreplay records Kafka topics into scenario files and replays them with the origi
 - Never assume a security setup. Kafka settings come only from client properties (`-c`, `KREPLAY_KAFKA_*`, `-X`, `-b`); support new setups through properties or JARs in `ext/`, not special code. Add a case to `SecurityModesIT` when a setup can be tested with Testcontainers.
 - Every command supports `--json`: one JSON object on standard output, logs on standard error. Keep exit codes in `ExitCodes` and document them in the README and the skill.
 - Nothing on the replay scheduler thread may block, log or allocate more than needed; measure precision changes with `bench/run-benchmarks.sh` before and after.
-- Bump `ScenarioFormat.VERSION` for any change to the file format and keep older versions readable.
+- Bump `ScenarioFormat.VERSION` for any change to the file format and keep older versions readable. `src/test/resources/scenarios/` holds files written by earlier versions' code; add one for the outgoing version when you bump it, and keep the tests that read them.

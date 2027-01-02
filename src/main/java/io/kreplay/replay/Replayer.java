@@ -15,9 +15,10 @@ import org.slf4j.LoggerFactory;
  * Replays a scenario file through a {@link RecordSender}, reproducing the original gaps between
  * records, and measures how faithfully it did so.
  *
- * <p>The timed loop runs on a dedicated thread. For each record it waits until the scheduled
- * instant with a {@link PreciseWaiter}, records the lag (actual minus scheduled), and hands the
- * record to the sender, which must not block.
+ * <p>Records of every topic in the scenario share one timeline, so their relative timing across
+ * topics is kept. The timed loop runs on a dedicated thread. For each record it waits until the
+ * scheduled instant with a {@link PreciseWaiter}, records the lag (actual minus scheduled), and
+ * hands the record to the sender, which must not block.
  */
 public final class Replayer {
   private static final Logger log = LoggerFactory.getLogger(Replayer.class);
@@ -45,6 +46,7 @@ public final class Replayer {
     try (ScenarioReader reader = new ScenarioReader(path);
         PrefetchingSource source = new PrefetchingSource(reader, options.prefetchBytes())) {
       String scenario = reader.header().source();
+      List<String> topics = reader.header().topicNames();
       source.start();
       source.awaitPrimed();
       sender.prepare();
@@ -63,7 +65,7 @@ public final class Replayer {
                 intervals.recordAck(nanos);
               }
             });
-        Run run = new Run(source, sender, scenario, intervals);
+        Run run = new Run(source, sender, scenario, topics, intervals);
         Thread scheduler = new Thread(run, "kreplay-scheduler");
         scheduler.start();
         scheduler.join();
@@ -112,6 +114,10 @@ public final class Replayer {
     private final IntervalLagRecorder intervals;
     private final LatencyStats lag = new LatencyStats();
     private final LatencyStats sendCall = new LatencyStats();
+    private final List<String> topics;
+    // Per scenario topic. With a single topic its lag is the overall lag, recorded once.
+    private final long[] sentByTopic;
+    private final LatencyStats[] lagByTopic;
     private long sent;
     private long startNanos;
     private long lastSendNanos;
@@ -124,8 +130,19 @@ public final class Replayer {
         PrefetchingSource source,
         RecordSender sender,
         String scenario,
+        List<String> topics,
         IntervalLagRecorder intervals) {
       this.intervals = intervals;
+      this.topics = topics;
+      this.sentByTopic = new long[topics.size()];
+      this.lagByTopic = new LatencyStats[topics.size()];
+      if (topics.size() == 1) {
+        lagByTopic[0] = lag;
+      } else {
+        for (int i = 0; i < topics.size(); i++) {
+          lagByTopic[i] = new LatencyStats();
+        }
+      }
       this.source = source;
       this.sender = sender;
       this.scenario = scenario;
@@ -184,6 +201,11 @@ public final class Replayer {
       waiter.waitUntil(target);
       long before = System.nanoTime();
       lag.record(before - target);
+      int topic = record.topicIndex();
+      sentByTopic[topic]++;
+      if (lagByTopic.length > 1) {
+        lagByTopic[topic].record(before - target);
+      }
       if (intervals != null) {
         intervals.record(before - target);
       }
@@ -213,6 +235,16 @@ public final class Replayer {
       Duration span =
           Duration.ofNanos(Math.round((lastTimestamp - firstTimestamp) * 1e6 / options.speed()));
       Duration elapsed = Duration.ofNanos(sent == 0 ? 0 : lastSendNanos - startNanos);
+      List<ReplayReport.TopicActivity> perTopic = new ArrayList<>();
+      for (int i = 0; i < topics.size(); i++) {
+        perTopic.add(
+            new ReplayReport.TopicActivity(
+                topics.get(i),
+                sender.target(i),
+                sentByTopic[i],
+                sender.failures(i),
+                lagByTopic[i].summary()));
+      }
       return new ReplayReport(
           runId,
           scenario,
@@ -227,7 +259,8 @@ public final class Replayer {
           starvations,
           stopped,
           windows,
-          gcActivity);
+          gcActivity,
+          perTopic);
     }
   }
 }

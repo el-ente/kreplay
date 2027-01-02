@@ -7,3 +7,5 @@ results/
 .idea/
 *.iml
 .DS_Store
+# Scenario files written by earlier format versions, for compatibility tests.
+!src/test/resources/scenarios/*.krpl

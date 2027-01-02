@@ -6,11 +6,17 @@ import io.kreplay.replay.RecordSender;
 import io.kreplay.replay.ReplayOptions;
 import io.kreplay.replay.ReplayReport;
 import io.kreplay.replay.Replayer;
+import io.kreplay.replay.TopicRouting;
+import io.kreplay.scenario.ScenarioReader;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Callable;
 import org.slf4j.Logger;
@@ -18,11 +24,14 @@ import org.slf4j.LoggerFactory;
 import picocli.CommandLine.Command;
 import picocli.CommandLine.Mixin;
 import picocli.CommandLine.Option;
+import picocli.CommandLine.ParameterException;
 import picocli.CommandLine.Spec;
 
 @Command(
     name = "replay",
-    description = "Publish a scenario to a topic, preserving the original gaps between messages.")
+    description =
+        "Publish a scenario to Kafka, preserving the original gaps between messages, across every"
+            + " topic it holds.")
 public final class ReplayCommand implements Callable<Integer> {
   @Mixin OutputOptions format;
 
@@ -41,8 +50,28 @@ public final class ReplayCommand implements Callable<Integer> {
 
   @Option(
       names = {"-t", "--topic"},
-      description = "Target topic. Required unless --dry-run.")
+      description =
+          "Target topic of a single-topic scenario. A scenario with several topics needs"
+              + " --topic-map or --keep-topic-names instead. Not needed with --dry-run.")
   String topic;
+
+  @Option(
+      names = "--topic-map",
+      split = ",",
+      paramLabel = "SRC=DST",
+      description =
+          "Publish the records recorded from topic SRC to topic DST. Repeat it, or separate pairs"
+              + " with commas, for each topic of the scenario. Every topic of the scenario needs a"
+              + " target.")
+  Map<String, String> topicMap = new LinkedHashMap<>();
+
+  @Option(
+      names = "--keep-topic-names",
+      description =
+          "Publish each topic the map does not name to a topic with its recorded name. Those are"
+              + " usually the production topics it was recorded from: use it only against another"
+              + " cluster.")
+  boolean keepTopicNames;
 
   @Option(
       names = "--dry-run",
@@ -143,19 +172,47 @@ public final class ReplayCommand implements Callable<Integer> {
       description = "Also write the replay report as JSON to this file.")
   Path report;
 
-  private RecordSender createSender() throws IOException {
+  /** The target of each scenario topic, or {@code null} for a dry run. */
+  private List<String> resolveTargets() throws IOException {
     if (dryRun) {
+      return null;
+    }
+    List<String> sources;
+    try (ScenarioReader reader = new ScenarioReader(input)) {
+      sources = reader.header().topicNames();
+    }
+    if (topic == null && topicMap.isEmpty() && !keepTopicNames && sources.size() == 1) {
+      throw new ParameterException(
+          spec.commandLine(), "--topic is required unless --dry-run is set");
+    }
+    List<String> targets;
+    try {
+      targets = TopicRouting.resolve(sources, topic, topicMap, keepTopicNames);
+    } catch (IllegalArgumentException e) {
+      throw new ParameterException(spec.commandLine(), e.getMessage(), e);
+    }
+    if (warmUpTopic != null && targets.contains(warmUpTopic)) {
+      throw new ParameterException(
+          spec.commandLine(), "--warm-up-topic must differ from every target topic");
+    }
+    Set<String> shared = TopicRouting.sharedTargets(targets);
+    if (!shared.isEmpty()) {
+      log.warn(
+          "Several source topics are replayed into {}; their records will be mixed there", shared);
+    }
+    for (int i = 0; i < sources.size(); i++) {
+      log.info("Replaying {} into {}", sources.get(i), targets.get(i));
+    }
+    return targets;
+  }
+
+  private RecordSender createSender(List<String> targets) throws IOException {
+    if (targets == null) {
       return new NoopSender();
-    }
-    if (topic == null) {
-      throw new IllegalArgumentException("--topic is required unless --dry-run is set");
-    }
-    if (topic.equals(warmUpTopic)) {
-      throw new IllegalArgumentException("--warm-up-topic must differ from --topic");
     }
     return new KafkaRecordSender(
         kafka.toProperties(),
-        topic,
+        targets,
         partitioning,
         timestamps,
         timingHeaders,
@@ -174,10 +231,11 @@ public final class ReplayCommand implements Callable<Integer> {
             warmUp,
             prefetchMemory,
             reportInterval);
+    List<String> targets = resolveTargets();
     Replayer replayer = new Replayer(options);
     ReplayReport result;
     try (GracefulShutdown shutdown = new GracefulShutdown(replayer::requestStop);
-        RecordSender sender = createSender()) {
+        RecordSender sender = createSender(targets)) {
       result = replayer.replay(input, sender);
     }
     log.info("{}", result.toText());

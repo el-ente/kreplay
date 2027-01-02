@@ -25,12 +25,14 @@ public final class ScenarioWriter implements Closeable {
   private final Path temp;
   private final DataOutputStream out;
   private long count;
+  private final int topicCount;
   private long lastTimestamp = Long.MIN_VALUE;
   private boolean committed;
   private boolean closed;
 
   public ScenarioWriter(Path target, ScenarioHeader header) throws IOException {
     this.target = target.toAbsolutePath();
+    this.topicCount = header.topics().size();
     Path dir = this.target.getParent();
     Files.createDirectories(dir);
     this.temp = Files.createTempFile(dir, "." + this.target.getFileName(), ".tmp");
@@ -40,18 +42,7 @@ public final class ScenarioWriter implements Closeable {
         raw = new GZIPOutputStream(raw, BUFFER_SIZE);
       }
       this.out = new DataOutputStream(new BufferedOutputStream(raw, BUFFER_SIZE));
-      out.writeInt(ScenarioFormat.MAGIC);
-      out.writeInt(ScenarioFormat.VERSION);
-      out.writeUTF(header.source());
-      out.writeUTF(header.timestampType());
-      out.writeLong(header.createdAt().toEpochMilli());
-      out.writeInt(header.partitions().size());
-      for (var entry : header.partitions().entrySet()) {
-        out.writeInt(entry.getKey());
-        out.writeLong(entry.getValue().firstOffset());
-        out.writeLong(entry.getValue().lastOffset());
-        out.writeLong(entry.getValue().messages());
-      }
+      ScenarioFormat.writeHeader(out, header);
     } catch (IOException | RuntimeException e) {
       raw.close();
       Files.deleteIfExists(temp);
@@ -74,6 +65,10 @@ public final class ScenarioWriter implements Closeable {
               + record.timestamp()
               + " < "
               + lastTimestamp);
+    }
+    if (record.topicIndex() >= topicCount) {
+      throw new IllegalArgumentException(
+          "Record refers to topic " + record.topicIndex() + " but the header lists " + topicCount);
     }
     lastTimestamp = record.timestamp();
     out.writeByte(ScenarioFormat.RECORD_MARKER);

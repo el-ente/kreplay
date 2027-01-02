@@ -6,6 +6,7 @@ import io.kreplay.record.StartPosition;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.List;
 import java.util.concurrent.Callable;
 import picocli.CommandLine.ArgGroup;
 import picocli.CommandLine.Command;
@@ -15,7 +16,9 @@ import picocli.CommandLine.Spec;
 
 @Command(
     name = "record",
-    description = "Read a topic within a window and write it, sorted by timestamp, to a scenario.")
+    description =
+        "Read one or more topics within a window and write them, sorted by timestamp on one"
+            + " timeline, to a scenario.")
 public final class RecordCommand implements Callable<Integer> {
   @Mixin OutputOptions format;
 
@@ -26,8 +29,12 @@ public final class RecordCommand implements Callable<Integer> {
   @Option(
       names = {"-t", "--topic"},
       required = true,
-      description = "Source topic.")
-  String topic;
+      split = ",",
+      paramLabel = "TOPIC",
+      description =
+          "Source topic. Repeat it, or separate names with commas, to record several topics into"
+              + " one scenario on a shared timeline.")
+  List<String> topics;
 
   @Option(
       names = {"-o", "--output"},
@@ -84,7 +91,7 @@ public final class RecordCommand implements Callable<Integer> {
     Recorder recorder =
         new Recorder(
             kafka.toProperties(),
-            topic,
+            topics,
             StartPosition.parse(from),
             end,
             maxMessages == null ? Long.MAX_VALUE : maxMessages,

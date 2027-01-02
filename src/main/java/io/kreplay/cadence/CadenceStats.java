@@ -14,7 +14,8 @@ import org.HdrHistogram.HistogramIterationValue;
  * not change the cadence, so the cadence error is measured as each delay's distance from the median
  * delay (jitter), and as the change in delay between consecutive records of the same partition
  * (interval error: how much each gap was stretched or shrunk). Records of one partition are written
- * in the order they were sent, which is their schedule order.
+ * in the order they were sent, which is their schedule order. Partitions of different topics are
+ * kept apart.
  */
 public final class CadenceStats {
   private static final long MAX_MICROS = 3_600_000_000L;
@@ -25,12 +26,17 @@ public final class CadenceStats {
   private final Histogram positive = new Histogram(MAX_MICROS, 3);
   private final Histogram negative = new Histogram(MAX_MICROS, 3);
   private final LatencyStats intervalError = new LatencyStats();
-  private final Map<Integer, Long> previousDelay = new HashMap<>();
+  private final Map<Long, Long> previousDelay = new HashMap<>();
   private long count;
   private long minDelay = Long.MAX_VALUE;
 
-  /** Adds one record. Times are epoch microseconds. */
+  /** Adds one record of a single-topic measurement. Times are epoch microseconds. */
   public void add(int partition, long scheduledMicros, long arrivalMicros) {
+    add(0, partition, scheduledMicros, arrivalMicros);
+  }
+
+  /** Adds one record of the topic with this index. Times are epoch microseconds. */
+  public void add(int topicIndex, int partition, long scheduledMicros, long arrivalMicros) {
     long delay = arrivalMicros - scheduledMicros;
     if (delay >= 0) {
       positive.recordValue(Math.min(MAX_MICROS, delay));
@@ -38,7 +44,7 @@ public final class CadenceStats {
       negative.recordValue(Math.min(MAX_MICROS, -delay));
     }
     minDelay = Math.min(minDelay, delay);
-    Long previous = previousDelay.put(partition, delay);
+    Long previous = previousDelay.put(((long) topicIndex << 32) | (partition & 0xFFFFFFFFL), delay);
     if (previous != null) {
       intervalError.record(Math.abs(delay - previous) * 1_000);
     }

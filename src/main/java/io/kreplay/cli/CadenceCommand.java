@@ -5,6 +5,7 @@ import io.kreplay.cadence.CadenceReport;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.concurrent.Callable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -16,8 +17,8 @@ import picocli.CommandLine.Spec;
 @Command(
     name = "cadence",
     description =
-        "Read a topic that kreplay replayed into and measure how closely records arrived on their"
-            + " schedule. The topic should use message.timestamp.type=LogAppendTime.")
+        "Read topics that kreplay replayed into and measure how closely records arrived on their"
+            + " schedule. The topics should use message.timestamp.type=LogAppendTime.")
 public final class CadenceCommand implements Callable<Integer> {
   @Mixin OutputOptions format;
 
@@ -30,8 +31,12 @@ public final class CadenceCommand implements Callable<Integer> {
   @Option(
       names = {"-t", "--topic"},
       required = true,
-      description = "Topic the replay wrote to.")
-  String topic;
+      split = ",",
+      paramLabel = "TOPIC",
+      description =
+          "Topic the replay wrote to. Repeat it, or separate names with commas, to measure the"
+              + " topics of a multi-topic replay together and see whether they arrived in step.")
+  List<String> topics;
 
   @Option(
       names = "--run",
@@ -43,7 +48,7 @@ public final class CadenceCommand implements Callable<Integer> {
 
   @Override
   public Integer call() throws Exception {
-    CadenceReport result = new CadenceAnalyzer(kafka.toProperties(), topic, runId).analyze();
+    CadenceReport result = new CadenceAnalyzer(kafka.toProperties(), topics, runId).analyze();
     log.info("{}", result.toText());
     if (format.json) {
       spec.commandLine().getOut().println(result.toJson().strip());
