@@ -138,6 +138,86 @@ class ReplayerTest {
     assertThat(report.messages()).isEqualTo(3);
   }
 
+  @Test
+  void replaysSeveralTopicsOnOneTimeline() throws Exception {
+    // Two topics whose records interleave: orders every 20 ms from 0, payments every 20 ms from
+    // 7 ms, and one payment sharing a millisecond with an order.
+    List<ScenarioRecord> records = new ArrayList<>();
+    long seq = 0;
+    for (int i = 0; i < 10; i++) {
+      records.add(record(1_000 + i * 20L, 0, seq++));
+      records.add(record(1_007 + i * 20L, 1, seq++));
+    }
+    records.add(record(1_200, 1, seq++));
+    records.add(record(1_200, 0, seq++));
+    records.sort(ScenarioRecord.REPLAY_ORDER);
+    Path file = dir.resolve("multi.krpl");
+    ScenarioHeader header =
+        new ScenarioHeader(
+            "orders,payments",
+            "CreateTime",
+            Instant.now(),
+            List.of(
+                new ScenarioHeader.Topic("orders", "CreateTime", java.util.Map.of()),
+                new ScenarioHeader.Topic("payments", "CreateTime", java.util.Map.of())));
+    try (ScenarioWriter writer = new ScenarioWriter(file, header)) {
+      for (ScenarioRecord r : records) {
+        writer.append(r);
+      }
+      writer.commit();
+    }
+    RecordingSender sender = new RecordingSender();
+
+    ReplayReport report = new Replayer(options(1.0, false)).replay(file, sender);
+
+    assertThat(report.messages()).isEqualTo(records.size());
+    // One timeline: records go out in file order, whichever topic they belong to.
+    assertThat(sender.sequence)
+        .containsExactlyElementsOf(
+            records.stream().map(r -> ByteBuffer.wrap(r.value()).getLong()).toList());
+    assertThat(sender.topics.subList(0, 4)).containsExactly(0, 1, 0, 1);
+    // Ties in one millisecond: topic order.
+    assertThat(sender.topics.subList(sender.topics.size() - 2, sender.topics.size()))
+        .containsExactly(0, 1);
+    long start = sender.sendNanos.get(0);
+    for (int i = 0; i < records.size(); i++) {
+      long expected = (records.get(i).timestamp() - records.get(0).timestamp()) * 1_000_000;
+      long actual = sender.sendNanos.get(i) - start;
+      assertThat(actual).isBetween(expected - 5_000_000, expected + 20_000_000);
+    }
+    assertThat(report.topics())
+        .extracting(ReplayReport.TopicActivity::source)
+        .containsExactly("orders", "payments");
+    assertThat(report.topics())
+        .extracting(ReplayReport.TopicActivity::messages)
+        .containsExactly(11L, 11L);
+    assertThat(report.topics().get(0).lag().count()).isEqualTo(11);
+    assertThat(report.topics().get(1).target()).isEqualTo("target-1");
+    assertThat(report.toJson())
+        .contains("\"source\": \"payments\", \"target\": \"target-1\", \"messages\": 11");
+  }
+
+  @Test
+  void singleTopicReportListsItsTopic() throws Exception {
+    Path file = scenario(new long[] {0, 5});
+    ReplayReport report = new Replayer(options(1.0, false)).replay(file, new NoopSender());
+    assertThat(report.topics())
+        .singleElement()
+        .satisfies(
+            t -> {
+              assertThat(t.source()).isEqualTo("test");
+              assertThat(t.target()).isNull();
+              assertThat(t.messages()).isEqualTo(2);
+              assertThat(t.lag().count()).isEqualTo(2);
+            });
+    assertThat(report.toJson()).contains("\"target\": null");
+  }
+
+  private static ScenarioRecord record(long timestamp, int topic, long seq) {
+    byte[] value = ByteBuffer.allocate(Long.BYTES).putLong(seq).array();
+    return new ScenarioRecord(timestamp, 0, seq, null, value, List.of(), topic);
+  }
+
   private static ReplayOptions options(double speed, boolean spread) {
     return new ReplayOptions(speed, spread, 200_000, Duration.ofMillis(50), 16_384, Duration.ZERO);
   }
@@ -158,6 +238,7 @@ class ReplayerTest {
   static class RecordingSender implements RecordSender {
     final List<Long> sequence = new ArrayList<>();
     final List<Long> sendNanos = new ArrayList<>();
+    final List<Integer> topics = new ArrayList<>();
 
     @Override
     public void prepare() {}
@@ -165,7 +246,13 @@ class ReplayerTest {
     @Override
     public void send(ScenarioRecord record, long scheduledNanos, long sendNanos) {
       sequence.add(ByteBuffer.wrap(record.value()).getLong());
+      topics.add(record.topicIndex());
       this.sendNanos.add(sendNanos);
+    }
+
+    @Override
+    public String target(int topicIndex) {
+      return "target-" + topicIndex;
     }
 
     @Override

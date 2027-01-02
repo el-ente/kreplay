@@ -22,6 +22,7 @@ import java.util.Locale;
  * @param stopped whether the run was interrupted before the end of the scenario
  * @param windows lag per time window, when interval reporting is on
  * @param gc garbage collector activity during the run
+ * @param topics what was sent for each source topic of the scenario
  */
 public record ReplayReport(
     String runId,
@@ -37,12 +38,26 @@ public record ReplayReport(
     long starvations,
     boolean stopped,
     List<Window> windows,
-    List<GcActivity> gc) {
+    List<GcActivity> gc,
+    List<TopicActivity> topics) {
 
   public ReplayReport {
     windows = List.copyOf(windows);
     gc = List.copyOf(gc);
+    topics = List.copyOf(topics);
   }
+
+  /**
+   * What was sent for one source topic of the scenario.
+   *
+   * @param source the topic the records were recorded from
+   * @param target the topic they were published to, or {@code null} for a dry run
+   * @param messages records of this topic handed to the sender
+   * @param failures records of this topic that could not be delivered
+   * @param lag lag of this topic's sends
+   */
+  public record TopicActivity(
+      String source, String target, long messages, long failures, LatencyStats.Summary lag) {}
 
   /**
    * Lag within one time window of the run.
@@ -73,6 +88,17 @@ public record ReplayReport(
   /** A multi-line human-readable summary. */
   public String toText() {
     StringBuilder extra = new StringBuilder();
+    for (TopicActivity t : topics) {
+      extra.append(
+          String.format(
+              Locale.ROOT,
+              "%n  topic         %s -> %s: %d sent, %d failed, lag p99 %.1f us",
+              t.source(),
+              t.target() == null ? "(dry run)" : t.target(),
+              t.messages(),
+              t.failures(),
+              t.lag().p99Micros()));
+    }
     for (GcActivity g : gc) {
       extra.append(
           String.format(
@@ -161,6 +187,7 @@ public record ReplayReport(
           "ackMicros": %s,
           "starvations": %d,
           "stopped": %s,
+          "topics": [%s],
           "gc": [%s],
           "windows": [%s],
           "environment": {"javaVersion": %s, "availableProcessors": %d, "os": %s}
@@ -179,11 +206,24 @@ public record ReplayReport(
         json(ack),
         starvations,
         stopped,
+        String.join(", ", topics.stream().map(ReplayReport::json).toList()),
         String.join(", ", gc.stream().map(ReplayReport::json).toList()),
         String.join(", ", windows.stream().map(ReplayReport::json).toList()),
         Json.quote(System.getProperty("java.version")),
         Runtime.getRuntime().availableProcessors(),
         Json.quote(System.getProperty("os.name") + " " + System.getProperty("os.arch")));
+  }
+
+  private static String json(TopicActivity t) {
+    return String.format(
+        Locale.ROOT,
+        "{\"source\": %s, \"target\": %s, \"messages\": %d, \"failures\": %d,"
+            + " \"lagMicros\": %s}",
+        Json.quote(t.source()),
+        t.target() == null ? "null" : Json.quote(t.target()),
+        t.messages(),
+        t.failures(),
+        json(t.lag()));
   }
 
   private static String json(GcActivity g) {

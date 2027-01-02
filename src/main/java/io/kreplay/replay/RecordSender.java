@@ -44,6 +44,22 @@ public interface RecordSender extends AutoCloseable {
   /** Number of records that could not be delivered. */
   long failures();
 
+  /**
+   * Number of records of the scenario topic with this index that could not be delivered. Senders
+   * that do not track it return 0.
+   */
+  default long failures(int topicIndex) {
+    return 0;
+  }
+
+  /**
+   * The topic that records of the scenario topic with this index are published to, or {@code null}
+   * for senders that publish nowhere.
+   */
+  default String target(int topicIndex) {
+    return null;
+  }
+
   @Override
   void close();
 }

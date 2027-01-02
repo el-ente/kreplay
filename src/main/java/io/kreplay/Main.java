@@ -44,7 +44,9 @@ public final class Main {
     }
     CommandLine cli = new CommandLine(new Main());
     cli.setCaseInsensitiveEnumValuesAllowed(true);
-    cli.setExitCodeExceptionMapper(e -> ExitCodes.ERROR);
+    // Invalid arguments, including ones a command rejects after parsing, exit with USAGE.
+    cli.setExitCodeExceptionMapper(
+        e -> e instanceof CommandLine.ParameterException ? ExitCodes.USAGE : ExitCodes.ERROR);
     cli.setExecutionExceptionHandler(
         (e, commandLine, parseResult) -> {
           log.error("{}", messageOf(e));

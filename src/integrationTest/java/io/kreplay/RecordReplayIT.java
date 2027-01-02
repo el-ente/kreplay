@@ -1,7 +1,10 @@
 package io.kreplay;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.within;
 
+import io.kreplay.cadence.CadenceAnalyzer;
+import io.kreplay.cadence.CadenceReport;
 import io.kreplay.kafka.KafkaRecordSender;
 import io.kreplay.record.EndPosition;
 import io.kreplay.record.Recorder;
@@ -86,7 +89,7 @@ class RecordReplayIT {
     assertThat(result.messages()).isEqualTo(300);
     assertThat(result.timestampType()).isEqualTo("CreateTime");
     try (ScenarioReader reader = new ScenarioReader(scenario)) {
-      assertThat(reader.header().partitions())
+      assertThat(reader.header().topics().get(0).partitions())
           .containsOnlyKeys(0, 1, 2)
           .allSatisfy(
               (partition, range) -> {
@@ -258,6 +261,237 @@ class RecordReplayIT {
         .isZero();
   }
 
+  @Test
+  void recordsSeveralTopicsOnOneTimelineAndReplaysThemInStep() throws Exception {
+    String orders = topic(2);
+    String payments = topic(1);
+    long base = Instant.now().minusSeconds(60).toEpochMilli();
+    int perTopic = 50;
+    // Interleaved timestamps: orders every 20 ms from 0, payments every 20 ms from 7 ms. Payments
+    // are produced first, so only sorting across topics puts them in the right place.
+    List<ProducerRecord<byte[], byte[]>> produced = new ArrayList<>();
+    for (int i = 0; i < perTopic; i++) {
+      ProducerRecord<byte[], byte[]> p =
+          new ProducerRecord<>(payments, 0, base + i * 20L + 7, bytes("p" + i), bytes("pay-" + i));
+      p.headers().add("origin", bytes("payments-" + i));
+      produced.add(p);
+    }
+    for (int i = 0; i < perTopic; i++) {
+      produced.add(
+          new ProducerRecord<>(orders, i % 2, base + i * 20L, bytes("o" + i), bytes("ord-" + i)));
+    }
+    produce(produced);
+
+    Path scenario = dir.resolve("flow.krpl.gz");
+    Recorder.Result result =
+        new Recorder(
+                clientProps(),
+                List.of(orders, payments),
+                new StartPosition.Earliest(),
+                new EndPosition.Now(),
+                Long.MAX_VALUE,
+                1 << 11, // tiny sort buffer to exercise spilling across topics
+                dir)
+            .record(scenario);
+
+    assertThat(result.messages()).isEqualTo(2L * perTopic);
+    assertThat(result.topics()).extracting(t -> t.name()).containsExactly(orders, payments);
+    assertThat(result.topics().get(0).partitions()).containsOnlyKeys(0, 1);
+    assertThat(result.topics().get(1).partitions())
+        .containsExactly(
+            Map.entry(0, new io.kreplay.scenario.ScenarioHeader.OffsetRange(0, 49, 50)));
+    assertThat(result.toJson()).contains("{\"topic\": \"" + payments + "\", \"messages\": 50,");
+    try (ScenarioReader reader = new ScenarioReader(scenario)) {
+      assertThat(reader.header().topicNames()).containsExactly(orders, payments);
+      assertThat(reader.header().source()).isEqualTo(orders + "," + payments);
+    }
+    List<ScenarioRecord> recorded = readAll(scenario);
+    assertThat(recorded).isSortedAccordingTo(ScenarioRecord.REPLAY_ORDER);
+    List<String> expectedOrder = new ArrayList<>();
+    for (int i = 0; i < perTopic; i++) {
+      expectedOrder.add("ord-" + i);
+      expectedOrder.add("pay-" + i);
+    }
+    assertThat(recorded)
+        .extracting(r -> string(r.value()))
+        .containsExactlyElementsOf(expectedOrder);
+    assertThat(recorded)
+        .allSatisfy(
+            r -> assertThat(r.topicIndex()).isEqualTo(string(r.value()).startsWith("ord") ? 0 : 1));
+
+    String ordersTarget = logAppendTimeTopic(2);
+    String paymentsTarget = logAppendTimeTopic(1);
+    ReplayReport report;
+    try (KafkaRecordSender sender =
+        new KafkaRecordSender(
+            clientProps(),
+            List.of(ordersTarget, paymentsTarget),
+            KafkaRecordSender.Partitioning.ORIGINAL,
+            KafkaRecordSender.TimestampMode.REPLAY,
+            true,
+            "multi-run",
+            topic(1),
+            200)) {
+      report =
+          new Replayer(
+                  new ReplayOptions(
+                      1.0, false, 200_000, Duration.ofMillis(200), 1L << 20, Duration.ZERO))
+              .replay(scenario, sender);
+    }
+    assertThat(report.messages()).isEqualTo(2L * perTopic);
+    assertThat(report.failures()).isZero();
+    assertThat(report.topics())
+        .extracting(t -> t.source() + ">" + t.target() + ":" + t.messages() + "/" + t.failures())
+        .containsExactly(
+            orders + ">" + ordersTarget + ":50/0", payments + ">" + paymentsTarget + ":50/0");
+
+    List<ConsumerRecord<byte[], byte[]>> replayedOrders = consumeAll(ordersTarget, perTopic);
+    List<ConsumerRecord<byte[], byte[]>> replayedPayments = consumeAll(paymentsTarget, perTopic);
+    assertThat(replayedOrders)
+        .hasSize(perTopic)
+        .allSatisfy(r -> assertThat(string(r.value())).startsWith("ord-"));
+    assertThat(replayedPayments)
+        .hasSize(perTopic)
+        .allSatisfy(
+            r -> {
+              assertThat(string(r.value())).startsWith("pay-");
+              assertThat(string(r.headers().lastHeader("origin").value()))
+                  .isEqualTo("payments-" + string(r.value()).substring(4));
+            });
+
+    Map<String, Long> scheduled = new HashMap<>();
+    Map<String, Long> sent = new HashMap<>();
+    for (ConsumerRecord<byte[], byte[]> r : concat(replayedOrders, replayedPayments)) {
+      scheduled.put(string(r.value()), micros(r, KafkaRecordSender.SCHEDULED_TIME_HEADER));
+      sent.put(string(r.value()), micros(r, KafkaRecordSender.SEND_TIME_HEADER));
+    }
+    // One timeline: every message was scheduled exactly at its original offset from the first
+    // message of the scenario, whichever topic it belongs to.
+    long origin = scheduled.get("ord-0");
+    for (int i = 0; i < perTopic; i++) {
+      assertThat(scheduled.get("ord-" + i) - origin).isCloseTo(i * 20_000L, within(2L));
+      assertThat(scheduled.get("pay-" + i) - origin).isCloseTo(i * 20_000L + 7_000, within(2L));
+    }
+    // And they went out in that order, with the gaps between topics kept. Loose bounds: CI
+    // machines are noisy; the benchmark measures precision.
+    List<String> bySendTime = new ArrayList<>(sent.keySet());
+    bySendTime.sort(java.util.Comparator.comparing(sent::get));
+    assertThat(bySendTime).containsExactlyElementsOf(expectedOrder);
+    List<Long> crossTopicGaps = new ArrayList<>();
+    for (int i = 0; i < perTopic; i++) {
+      crossTopicGaps.add(sent.get("pay-" + i) - sent.get("ord-" + i));
+    }
+    crossTopicGaps.sort(null);
+    assertThat(crossTopicGaps.get(perTopic / 2)).isBetween(6_000L, 8_000L);
+    assertThat(crossTopicGaps).allSatisfy(gap -> assertThat(gap).isBetween(0L, 20_000L));
+
+    CadenceReport cadence =
+        new CadenceAnalyzer(clientProps(), List.of(ordersTarget, paymentsTarget), "multi-run")
+            .analyze();
+    assertThat(cadence.result().messages()).isEqualTo(2L * perTopic);
+    assertThat(cadence.arrivalClock()).isEqualTo("LogAppendTime");
+    assertThat(cadence.topics())
+        .extracting(t -> t.topic() + ":" + t.result().messages() + ":" + t.arrivalClock())
+        .containsExactly(ordersTarget + ":50:LogAppendTime", paymentsTarget + ":50:LogAppendTime");
+    assertThat(cadence.topicSkewMicros()).isBetween(0L, 50_000L);
+    assertThat(cadence.toJson()).contains("\"topicSkewMicros\": ").contains(paymentsTarget);
+  }
+
+  @Test
+  void cliRecordsInspectsAndReplaysSeveralTopics() throws Exception {
+    String orders = topic(1);
+    String payments = topic(1);
+    long base = Instant.now().minusSeconds(30).toEpochMilli();
+    List<ProducerRecord<byte[], byte[]>> produced = new ArrayList<>();
+    for (int i = 0; i < 20; i++) {
+      produced.add(new ProducerRecord<>(orders, 0, base + i * 5L, null, bytes("o" + i)));
+      produced.add(new ProducerRecord<>(payments, 0, base + i * 5L + 2, null, bytes("p" + i)));
+    }
+    produce(produced);
+    Path scenario = dir.resolve("cli-flow.krpl");
+    String bootstrap = KAFKA.getBootstrapServers();
+
+    assertThat(
+            Main.run(
+                "record",
+                "-b",
+                bootstrap,
+                "-t",
+                orders + "," + payments,
+                "-o",
+                scenario.toString()))
+        .isZero();
+    assertThat(io.kreplay.scenario.ScenarioSummary.of(scenario).topics())
+        .extracting(t -> t.topic().name() + ":" + t.messages())
+        .containsExactly(orders + ":20", payments + ":20");
+
+    // A single --topic is ambiguous for this file, and so is a map that leaves a topic out.
+    assertThat(Main.run("replay", "-b", bootstrap, "-i", scenario.toString(), "-t", topic(1)))
+        .isEqualTo(io.kreplay.cli.ExitCodes.USAGE);
+    assertThat(
+            Main.run(
+                "replay", "-b", bootstrap, "-i", scenario.toString(), "--topic-map", orders + "=x"))
+        .isEqualTo(io.kreplay.cli.ExitCodes.USAGE);
+
+    String ordersTarget = topic(1);
+    String paymentsTarget = topic(1);
+    Path report = dir.resolve("multi-report.json");
+    assertThat(
+            Main.run(
+                "replay",
+                "-b",
+                bootstrap,
+                "-i",
+                scenario.toString(),
+                "--topic-map",
+                orders + "=" + ordersTarget + "," + payments + "=" + paymentsTarget,
+                "--warm-up",
+                "100ms",
+                "--report",
+                report.toString()))
+        .isZero();
+    assertThat(consumeAll(ordersTarget, 20))
+        .hasSize(20)
+        .allSatisfy(r -> assertThat(string(r.value())).startsWith("o"));
+    assertThat(consumeAll(paymentsTarget, 20))
+        .hasSize(20)
+        .allSatisfy(r -> assertThat(string(r.value())).startsWith("p"));
+    assertThat(java.nio.file.Files.readString(report))
+        .contains("\"messages\": 40")
+        .contains("\"target\": \"" + paymentsTarget + "\", \"messages\": 20, \"failures\": 0");
+  }
+
+  /** The fixture was written by the previous scenario format (version 2) before this change. */
+  @Test
+  void replaysScenarioFilesFromThePreviousFormat() throws Exception {
+    Path fixture = Path.of("src", "test", "resources", "scenarios", "orders-v2.krpl");
+    String target = topic(2);
+    assertThat(
+            Main.run(
+                "replay",
+                "-b",
+                KAFKA.getBootstrapServers(),
+                "-i",
+                fixture.toString(),
+                "-t",
+                target,
+                "--partitioning",
+                "ORIGINAL",
+                "--warm-up",
+                "0s"))
+        .isZero();
+    List<ConsumerRecord<byte[], byte[]>> replayed = consumeAll(target, 5);
+    assertThat(replayed)
+        .extracting(r -> string(r.value()))
+        .containsExactlyInAnyOrder("value-0", "value-1", "value-2", "value-3", "value-4");
+    assertThat(replayed)
+        .allSatisfy(
+            r ->
+                assertThat(string(r.headers().lastHeader("origin").value()))
+                    .isEqualTo("o" + string(r.value()).substring(6)));
+    assertThat(replayed.stream().filter(r -> r.partition() == 1)).hasSize(2);
+  }
+
   private static Properties clientProps() {
     Properties props = new Properties();
     props.put("bootstrap.servers", KAFKA.getBootstrapServers());
@@ -307,6 +541,32 @@ class RecordReplayIT {
       }
     }
     return out;
+  }
+
+  private static String logAppendTimeTopic(int partitions) throws Exception {
+    String name = "t-" + UUID.randomUUID();
+    admin
+        .createTopics(
+            List.of(
+                new NewTopic(name, partitions, (short) 1)
+                    .configs(Map.of("message.timestamp.type", "LogAppendTime"))))
+        .all()
+        .get();
+    return name;
+  }
+
+  private static long micros(ConsumerRecord<byte[], byte[]> record, String header) {
+    return ByteBuffer.wrap(record.headers().lastHeader(header).value()).getLong();
+  }
+
+  private static <T> List<T> concat(List<T> a, List<T> b) {
+    List<T> out = new ArrayList<>(a);
+    out.addAll(b);
+    return out;
+  }
+
+  private static String string(byte[] bytes) {
+    return new String(bytes, StandardCharsets.UTF_8);
   }
 
   private static byte[] bytes(String s) {

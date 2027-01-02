@@ -4,6 +4,7 @@ import io.kreplay.scenario.ExternalSorter;
 import io.kreplay.scenario.ScenarioHeader;
 import io.kreplay.scenario.ScenarioRecord;
 import io.kreplay.scenario.ScenarioWriter;
+import io.kreplay.util.Json;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -12,10 +13,12 @@ import java.util.ArrayList;
 import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Properties;
 import java.util.Set;
+import java.util.TreeMap;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.ConsumerRecords;
@@ -32,8 +35,8 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Reads every partition of a topic within a window and writes the records, sorted by timestamp, to
- * a scenario file. No consumer group offsets are committed.
+ * Reads every partition of one or more topics within a window and writes the records, sorted by
+ * timestamp on a single timeline, to a scenario file. No consumer group offsets are committed.
  */
 public final class Recorder {
   private static final Logger log = LoggerFactory.getLogger(Recorder.class);
@@ -42,7 +45,8 @@ public final class Recorder {
   private static final long PROGRESS_INTERVAL_NANOS = Duration.ofSeconds(10).toNanos();
 
   private final Properties consumerProperties;
-  private final String topic;
+  private final List<String> topics;
+  private final Map<String, Integer> topicIndex = new HashMap<>();
   private final StartPosition start;
   private final EndPosition end;
   private final long maxMessages;
@@ -51,10 +55,7 @@ public final class Recorder {
   private volatile boolean stopRequested;
   private volatile KafkaConsumer<byte[], byte[]> activeConsumer;
 
-  /**
-   * @param maxMessages stop after this many records; {@code Long.MAX_VALUE} for no limit
-   * @param sortMemoryBytes memory to use for sorting before spilling to {@code tempDir}
-   */
+  /** Records a single topic. */
   public Recorder(
       Properties consumerProperties,
       String topic,
@@ -63,8 +64,44 @@ public final class Recorder {
       long maxMessages,
       long sortMemoryBytes,
       Path tempDir) {
+    this(
+        consumerProperties,
+        List.of(Objects.requireNonNull(topic, "topic")),
+        start,
+        end,
+        maxMessages,
+        sortMemoryBytes,
+        tempDir);
+  }
+
+  /**
+   * @param topics the topics to record, in the order the scenario lists them; at least one, no
+   *     duplicates
+   * @param maxMessages stop after this many records, across every topic; {@code Long.MAX_VALUE} for
+   *     no limit
+   * @param sortMemoryBytes memory to use for sorting before spilling to {@code tempDir}
+   */
+  public Recorder(
+      Properties consumerProperties,
+      List<String> topics,
+      StartPosition start,
+      EndPosition end,
+      long maxMessages,
+      long sortMemoryBytes,
+      Path tempDir) {
     this.consumerProperties = withDefaults(consumerProperties);
-    this.topic = Objects.requireNonNull(topic, "topic");
+    this.topics = List.copyOf(topics);
+    if (this.topics.isEmpty()) {
+      throw new IllegalArgumentException("At least one topic is required");
+    }
+    for (String topic : this.topics) {
+      if (topic.isBlank()) {
+        throw new IllegalArgumentException("Topic names must not be empty");
+      }
+      if (topicIndex.putIfAbsent(topic, topicIndex.size()) != null) {
+        throw new IllegalArgumentException("Topic " + topic + " is listed more than once");
+      }
+    }
     this.start = Objects.requireNonNull(start, "start");
     this.end = Objects.requireNonNull(end, "end");
     if (maxMessages <= 0) {
@@ -113,16 +150,18 @@ public final class Recorder {
       Map<TopicPartition, Long> endOffsets = initialEndOffsets(consumer, partitions);
       Instant endInstant = end instanceof EndPosition.At at ? at.instant() : null;
       if (endInstant != null) {
-        log.info(
-            "Recording {} partitions {} until {}", topic, partitionNumbers(partitions), endInstant);
+        log.info("Recording partitions {} until {}", partitions, endInstant);
       } else {
-        log.info("Recording {} up to end offsets {}", topic, endOffsets);
+        log.info("Recording up to end offsets {}", endOffsets);
       }
 
-      Set<TimestampType> timestampTypes = EnumSet.noneOf(TimestampType.class);
+      List<Set<TimestampType>> timestampTypes = new ArrayList<>();
+      for (int i = 0; i < topics.size(); i++) {
+        timestampTypes.add(EnumSet.noneOf(TimestampType.class));
+      }
       // Per source partition: first offset, last offset, count. Records of one partition arrive
       // in offset order.
-      Map<Integer, long[]> ranges = new java.util.TreeMap<>();
+      Map<TopicPartition, long[]> ranges = new HashMap<>();
       long nextProgress = System.nanoTime() + PROGRESS_INTERVAL_NANOS;
       boolean stoppedEarly = false;
       while (true) {
@@ -154,10 +193,13 @@ public final class Recorder {
           if (!inWindow(record, endOffsets, endInstant)) {
             continue;
           }
-          timestampTypes.add(record.timestampType());
-          sorter.add(toScenarioRecord(record));
+          int index = topicIndex.get(record.topic());
+          timestampTypes.get(index).add(record.timestampType());
+          sorter.add(toScenarioRecord(record, index));
           long[] range =
-              ranges.computeIfAbsent(record.partition(), p -> new long[] {record.offset(), 0, 0});
+              ranges.computeIfAbsent(
+                  new TopicPartition(record.topic(), record.partition()),
+                  tp -> new long[] {record.offset(), 0, 0});
           range[1] = record.offset();
           range[2]++;
           if (sorter.size() >= maxMessages) {
@@ -178,18 +220,37 @@ public final class Recorder {
         log.warn("Recording stopped early; writing the {} messages read so far", sorter.size());
       }
 
-      String timestampType = describe(timestampTypes);
-      if (timestampType.equals("Mixed")) {
-        log.warn("Topic {} has records with different timestamp types: {}", topic, timestampTypes);
+      Set<TimestampType> allTypes = EnumSet.noneOf(TimestampType.class);
+      List<ScenarioHeader.Topic> recorded = new ArrayList<>();
+      for (int i = 0; i < topics.size(); i++) {
+        String topic = topics.get(i);
+        Set<TimestampType> types = timestampTypes.get(i);
+        allTypes.addAll(types);
+        if (types.size() > 1) {
+          log.warn("Topic {} has records with different timestamp types: {}", topic, types);
+        }
+        Map<Integer, ScenarioHeader.OffsetRange> offsets = new TreeMap<>();
+        ranges.forEach(
+            (tp, r) -> {
+              if (tp.topic().equals(topic)) {
+                offsets.put(tp.partition(), new ScenarioHeader.OffsetRange(r[0], r[1], r[2]));
+              }
+            });
+        log.info("Recorded offset ranges of {} by partition: {}", topic, offsets);
+        recorded.add(new ScenarioHeader.Topic(topic, describe(types), offsets));
       }
-      Map<Integer, ScenarioHeader.OffsetRange> recorded = new java.util.TreeMap<>();
-      ranges.forEach(
-          (partition, r) ->
-              recorded.put(partition, new ScenarioHeader.OffsetRange(r[0], r[1], r[2])));
-      log.info("Recorded offset ranges by partition: {}", recorded);
+      String timestampType = describe(allTypes);
+      if (timestampType.equals("Mixed")) {
+        log.warn(
+            "The recorded records have different timestamp types: {}. Their timelines may not be"
+                + " comparable.",
+            allTypes);
+      }
       try (ScenarioWriter writer =
           new ScenarioWriter(
-              output, new ScenarioHeader(topic, timestampType, Instant.now(), recorded))) {
+              output,
+              new ScenarioHeader(
+                  String.join(",", topics), timestampType, Instant.now(), recorded))) {
         sorter.writeTo(writer);
         writer.commit();
         log.info(
@@ -200,17 +261,19 @@ public final class Recorder {
   }
 
   private List<TopicPartition> partitionsOf(KafkaConsumer<byte[], byte[]> consumer) {
-    List<PartitionInfo> infos = consumer.partitionsFor(topic, METADATA_TIMEOUT);
-    if (infos == null || infos.isEmpty()) {
-      throw new IllegalStateException("Topic " + topic + " does not exist or has no partitions");
-    }
-    Set<Integer> existing = new java.util.TreeSet<>();
-    for (PartitionInfo info : infos) {
-      existing.add(info.partition());
-    }
     List<TopicPartition> partitions = new ArrayList<>();
-    for (int partition : existing) {
-      partitions.add(new TopicPartition(topic, partition));
+    for (String topic : topics) {
+      List<PartitionInfo> infos = consumer.partitionsFor(topic, METADATA_TIMEOUT);
+      if (infos == null || infos.isEmpty()) {
+        throw new IllegalStateException("Topic " + topic + " does not exist or has no partitions");
+      }
+      Set<Integer> existing = new java.util.TreeSet<>();
+      for (PartitionInfo info : infos) {
+        existing.add(info.partition());
+      }
+      for (int partition : existing) {
+        partitions.add(new TopicPartition(topic, partition));
+      }
     }
     return partitions;
   }
@@ -247,10 +310,6 @@ public final class Recorder {
     }
   }
 
-  private static List<Integer> partitionNumbers(List<TopicPartition> partitions) {
-    return partitions.stream().map(TopicPartition::partition).toList();
-  }
-
   private static boolean reachedEnd(
       KafkaConsumer<byte[], byte[]> consumer,
       List<TopicPartition> partitions,
@@ -276,7 +335,8 @@ public final class Recorder {
     return endInstant == null || record.timestamp() < endInstant.toEpochMilli();
   }
 
-  private static ScenarioRecord toScenarioRecord(ConsumerRecord<byte[], byte[]> record) {
+  private static ScenarioRecord toScenarioRecord(
+      ConsumerRecord<byte[], byte[]> record, int topicIndex) {
     List<ScenarioRecord.Header> headers = new ArrayList<>();
     for (Header header : record.headers()) {
       headers.add(new ScenarioRecord.Header(header.key(), header.value()));
@@ -287,7 +347,8 @@ public final class Recorder {
         record.offset(),
         record.key(),
         record.value(),
-        headers);
+        headers,
+        topicIndex);
   }
 
   static String describe(Set<TimestampType> types) {
@@ -308,44 +369,60 @@ public final class Recorder {
    * Outcome of a recording.
    *
    * @param output the scenario file written
-   * @param messages records written to the scenario
-   * @param timestampType timestamp type of the recorded records
+   * @param messages records written to the scenario, across every topic
+   * @param timestampType timestamp type of the recorded records, across every topic
    * @param stoppedEarly whether the recording was interrupted before the end of its window
-   * @param partitions the offset range read from each partition
+   * @param topics each recorded topic with its timestamp type and the offset range read from each
+   *     partition
    */
   public record Result(
       Path output,
       long messages,
       String timestampType,
       boolean stoppedEarly,
-      Map<Integer, ScenarioHeader.OffsetRange> partitions) {
+      List<ScenarioHeader.Topic> topics) {
+
+    public Result {
+      topics = List.copyOf(topics);
+    }
 
     public String toJson() {
-      StringBuilder ranges = new StringBuilder();
-      partitions.forEach(
-          (partition, r) -> {
-            if (ranges.length() > 0) {
-              ranges.append(", ");
-            }
-            ranges.append(
-                String.format(
-                    java.util.Locale.ROOT,
-                    "{\"partition\": %d, \"firstOffset\": %d, \"lastOffset\": %d,"
-                        + " \"messages\": %d}",
-                    partition,
-                    r.firstOffset(),
-                    r.lastOffset(),
-                    r.messages()));
-          });
+      List<String> ranges = new ArrayList<>();
+      List<String> topicJson = new ArrayList<>();
+      for (ScenarioHeader.Topic topic : topics) {
+        long count = 0;
+        for (var entry : topic.partitions().entrySet()) {
+          ScenarioHeader.OffsetRange r = entry.getValue();
+          count += r.messages();
+          ranges.add(
+              String.format(
+                  Locale.ROOT,
+                  "{\"topic\": %s, \"partition\": %d, \"firstOffset\": %d,"
+                      + " \"lastOffset\": %d, \"messages\": %d}",
+                  Json.quote(topic.name()),
+                  entry.getKey(),
+                  r.firstOffset(),
+                  r.lastOffset(),
+                  r.messages()));
+        }
+        topicJson.add(
+            String.format(
+                Locale.ROOT,
+                "{\"topic\": %s, \"messages\": %d, \"timestampType\": %s}",
+                Json.quote(topic.name()),
+                count,
+                Json.quote(topic.timestampType())));
+      }
       return String.format(
-          java.util.Locale.ROOT,
+          Locale.ROOT,
           "{\"output\": %s, \"messages\": %d, \"timestampType\": %s, \"stoppedEarly\": %s,"
-              + " \"offsetRanges\": [%s]}%n",
-          io.kreplay.util.Json.quote(output.toString()),
+              + " \"topics\": [%s], \"offsetRanges\": [%s]}%n",
+          Json.quote(output.toString()),
           messages,
-          io.kreplay.util.Json.quote(timestampType),
+          Json.quote(timestampType),
           stoppedEarly,
-          ranges);
+          String.join(", ", topicJson),
+          String.join(", ", ranges));
     }
   }
 }

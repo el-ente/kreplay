@@ -59,4 +59,18 @@ class CadenceStatsTest {
     assertThat(r.messages()).isEqualTo(2_000_000);
     assertThat(r.jitter().p99Micros()).isLessThan(10.0);
   }
+
+  @Test
+  void keepsPartitionsOfDifferentTopicsApart() {
+    CadenceStats stats = new CadenceStats();
+    // Partition 0 of two topics, interleaved: each topic's own gaps are exact, so no interval
+    // error, even though the two topics have different constant delays.
+    for (int i = 0; i < 100; i++) {
+      stats.add(0, 0, i * 1_000L, i * 1_000L + 100);
+      stats.add(1, 0, i * 1_000L + 500, i * 1_000L + 500 + 2_100);
+    }
+    CadenceStats.Result result = stats.compute();
+    assertThat(result.messages()).isEqualTo(200);
+    assertThat(result.intervalError().maxMicros()).isLessThan(1.0);
+  }
 }

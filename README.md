@@ -1,6 +1,6 @@
 # kreplay
 
-Records traffic from a Kafka topic and replays it preserving the original order and the time gaps between messages. Built to benchmark services that consume from a topic and write to an output topic: change the implementation, replay the exact same traffic, and compare numbers.
+Records traffic from one or more Kafka topics and replays it preserving the original order and the time gaps between messages, across topics too. Built to benchmark services that consume from a topic and write to an output topic: change the implementation, replay the exact same traffic, and compare numbers.
 
 ## Get kreplay
 
@@ -104,17 +104,25 @@ Capture live traffic for five minutes instead:
 kreplay record -b localhost:9092 -t orders --from latest --for 5m -o live.krpl.gz
 ```
 
+Record several topics into one scenario, and replay each into its own target on a single timeline, so the gaps between messages of different topics are kept too:
+
+```sh
+kreplay record -b localhost:9092 -t orders -t payments -o flow.krpl.gz
+kreplay replay -b localhost:9092 -i flow.krpl.gz \
+  --topic-map orders=orders-replay --topic-map payments=payments-replay
+```
+
 A scenario file holds the exact recorded range, including the offsets read from each partition, so it can be replayed any number of times after the topic's retention has deleted the original messages.
 
 ### Commands
 
 | Command | What it does |
 |---|---|
-| `record` | Reads every partition of a topic within a window (`--from earliest\|latest\|<instant>`, `--to now\|<instant>` or `--for <duration>`) and writes the records sorted by timestamp. Large recordings are sorted on disk (`--sort-memory`). |
-| `replay` | Publishes a scenario to a topic on its original timeline, scaled by `--speed`, and reports the lag of every send. |
+| `record` | Reads every partition of one or more topics (repeat `-t` or separate names with commas) within a window (`--from earliest\|latest\|<instant>`, `--to now\|<instant>` or `--for <duration>`) and writes the records of all of them sorted by timestamp into one file. Large recordings are sorted on disk (`--sort-memory`). |
+| `replay` | Publishes a scenario on its original timeline, scaled by `--speed`, and reports the lag of every send, overall and per topic. A single-topic scenario goes to `-t <topic>`; with several topics, each one needs a target: `--topic-map SRC=DST` (repeatable), and `--keep-topic-names` for topics the map does not name. |
 | `generate` | Writes a synthetic scenario with a fixed rate and optional bursts, to test precision against a known cadence. |
-| `inspect` | Prints a scenario's source, timestamp type, size, span, peak rates and the offset range recorded from each partition. |
-| `cadence` | Reads the topic a replay wrote to and compares when each record reached the broker with when it was scheduled. |
+| `inspect` | Prints a scenario's source, format version, timestamp type, size, span and peak rates, and for each topic its messages, rates, where it starts on the timeline and the offset range recorded from each partition. |
+| `cadence` | Reads the topics a replay wrote to and compares when each record reached the broker with when it was scheduled, overall and per topic. |
 
 Run `kreplay help <command>` for every option.
 
@@ -206,6 +214,7 @@ The integration tests run `replay`, `record` and `cadence` against a real broker
 - `--report-interval 5m`: also reports lag and acknowledgement latency per window, to see whether precision drifts over a long run.
 - `--spread-within-ms`: spreads messages that share a timestamp across that millisecond instead of sending them back to back.
 - `--spin-threshold` (default `200us`): how long before each send the scheduler stops parking and spins.
+- `--topic-map SRC=DST` and `--keep-topic-names`: where each topic of a multi-topic scenario goes. Every topic needs a target; `--keep-topic-names` publishes to topics with the recorded names, which are usually production topics, so use it only against another cluster.
 - `--partitioning KEY|ORIGINAL` and `--timestamps REPLAY|ORIGINAL`: hash the original key or reuse the original partition number; stamp records with the replay time or keep the recorded timestamp.
 - JVM: the launcher uses generational ZGC. For benchmarks, also fix and pre-touch the heap: `JAVA_OPTS="-Xms2g -Xmx2g -XX:+AlwaysPreTouch"`.
 
@@ -217,7 +226,7 @@ A replay report has three timings, all from the JVM's monotonic clock (`System.n
 - **Send call:** how long `producer.send()` took to return (serializing, choosing the partition, appending to the producer's buffer).
 - **Ack:** time from the send to the broker's acknowledgement, measured in the producer callback. It includes the producer's buffering, the network and the broker write.
 
-Each replayed record carries headers with its send time and scheduled time (epoch microseconds) and the run id (`--no-timing-headers` turns them off). `kreplay cadence -t <topic> --run <id>` uses them to measure the **arrival cadence**: for each record, the broker's append time minus the scheduled time. A constant delay does not change the cadence, so it reports the **jitter** (distance from the median delay) and the **interval error** (how much each gap between consecutive records was stretched or shrunk). The target topic needs `message.timestamp.type=LogAppendTime` so the record timestamp is the broker's arrival time; those timestamps have millisecond resolution, so single values are accurate to about ±0.5 ms. If kreplay and the broker run on different hosts, clock offset shifts the delay but not the jitter or the interval error.
+Each replayed record carries headers with its send time and scheduled time (epoch microseconds) and the run id (`--no-timing-headers` turns them off). `kreplay cadence -t <topic> --run <id>` uses them to measure the **arrival cadence**: for each record, the broker's append time minus the scheduled time. A constant delay does not change the cadence, so it reports the **jitter** (distance from the median delay) and the **interval error** (how much each gap between consecutive records was stretched or shrunk). The target topic needs `message.timestamp.type=LogAppendTime` so the record timestamp is the broker's arrival time; those timestamps have millisecond resolution, so single values are accurate to about ±0.5 ms. If kreplay and the broker run on different hosts, clock offset shifts the delay but not the jitter or the interval error. After a multi-topic replay, pass every target (`-t a,b`): all topics share one schedule, so the report adds each topic's statistics and `topicSkewMicros`, the largest difference between the topics' median delays, which shows whether they arrived in step.
 
 Exit codes: `0` success, `1` error, `2` invalid arguments, `3` some sends failed, `4` nothing recorded, generated or measured.
 
@@ -231,7 +240,11 @@ Exit codes: `0` success, `1` error, `2` invalid arguments, `3` some sends failed
 
 ### Scenario file format
 
-A binary file, gzip-compressed when the name ends in `.gz`: a header (source, timestamp type, creation time and the offset range read from each partition), then each record (timestamp, partition, offset, key, value, headers), then a trailer with the record count, so truncated files are detected. Files are written to a temporary name and moved into place only when complete.
+A binary file, gzip-compressed when the name ends in `.gz`: a header (source, timestamp type, creation time, and a table of topics, each with its name, timestamp type and the offset range read from each partition), then each record (topic index, timestamp, partition, offset, key, value, headers), then a trailer with the record count, so truncated files are detected. Files are written to a temporary name and moved into place only when complete.
+
+The current format is version 3, which added several topics per file. kreplay reads versions 1 and 2 as a single topic named after their source; kreplay releases before version 3 cannot read version 3 files.
+
+Records are in timestamp order across all topics. Records of different topics that share a millisecond are ordered by topic, in the order the topics were given to `record`, since Kafka timestamps do not say which came first. A shared timeline is only as true as the clocks behind it: topics with different timestamp types, or producers with skewed clocks, line up as they were stamped, not as they happened.
 
 ## Architecture
 
@@ -246,8 +259,8 @@ source topic ──► scenario file ──────► input topic ──►
 
 ### 1. Record
 
-- A consumer reads the source topic, all partitions, within a time window or offset range.
-- For each message it stores: timestamp, key, value, headers and partition.
+- A consumer reads the source topics, all partitions, within a time window or offset range.
+- For each message it stores: topic, timestamp, key, value, headers and partition.
 - Writes a file sorted by timestamp. That file is the "scenario": record once, replay as many times as needed.
 
 ### 2. Replay
@@ -255,6 +268,7 @@ source topic ──► scenario file ──────► input topic ──►
 - Reads the scenario and schedules each message on an absolute timeline:
   `send_at = start + (timestamp − first_timestamp) / speed`.
   Because every send time is computed from the run's start, a late message does not push the next one back and error never accumulates.
+- All topics of a scenario share that timeline and one scheduler thread, so their relative timing is kept; each record goes to the target of its topic.
 - `speed` is a configurable factor (1 = real time, 2 = twice as fast, and so on).
 - Publishes with the original key, so each message lands on the same logical partition.
 - Measures, for every send, the drift between planned and actual send time, and reports it at the end. A high p99 drift means the run was not faithful and should not be compared.

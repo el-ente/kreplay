@@ -7,10 +7,13 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Properties;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicLongArray;
 import java.util.concurrent.locks.LockSupport;
 import java.util.function.LongConsumer;
 import org.apache.kafka.clients.producer.KafkaProducer;
@@ -27,7 +30,10 @@ import org.apache.kafka.common.serialization.ByteArraySerializer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-/** Publishes replayed records to a Kafka topic with an asynchronous producer. */
+/**
+ * Publishes replayed records to Kafka with one asynchronous producer. Each record goes to the
+ * target topic of its scenario topic, so several topics share one producer and one timeline.
+ */
 public final class KafkaRecordSender implements RecordSender {
   /** Header marking warm-up messages, so consumers of the warm-up topic can tell them apart. */
   public static final String WARM_UP_HEADER = "kreplay-warm-up";
@@ -65,7 +71,7 @@ public final class KafkaRecordSender implements RecordSender {
   }
 
   private final KafkaProducer<byte[], byte[]> producer;
-  private final String topic;
+  private final String[] targets;
   private final Partitioning partitioning;
   private final TimestampMode timestampMode;
   private final boolean timingHeaders;
@@ -76,13 +82,39 @@ public final class KafkaRecordSender implements RecordSender {
   private final String warmUpTopic;
   private final int warmUpMessages;
   private final AtomicLong failures = new AtomicLong();
-  private int partitionCount = -1;
+  private final AtomicLongArray failuresByTopic;
+  private int[] partitionCounts;
   private long epochMicrosAtBase;
   private long nanoBase;
 
+  /** A sender for a single-topic scenario. */
   public KafkaRecordSender(
       Properties producerProperties,
       String topic,
+      Partitioning partitioning,
+      TimestampMode timestampMode,
+      boolean timingHeaders,
+      String runId,
+      String warmUpTopic,
+      int warmUpMessages) {
+    this(
+        producerProperties,
+        List.of(Objects.requireNonNull(topic, "topic")),
+        partitioning,
+        timestampMode,
+        timingHeaders,
+        runId,
+        warmUpTopic,
+        warmUpMessages);
+  }
+
+  /**
+   * @param targets the topic each scenario topic is published to, indexed like the scenario
+   *     header's topics (see {@link io.kreplay.replay.TopicRouting})
+   */
+  public KafkaRecordSender(
+      Properties producerProperties,
+      List<String> targets,
       Partitioning partitioning,
       TimestampMode timestampMode,
       boolean timingHeaders,
@@ -94,7 +126,17 @@ public final class KafkaRecordSender implements RecordSender {
     }
     this.warmUpTopic = warmUpTopic;
     this.warmUpMessages = warmUpMessages;
-    this.topic = Objects.requireNonNull(topic, "topic");
+    if (targets.isEmpty()) {
+      throw new IllegalArgumentException("At least one target topic is required");
+    }
+    this.targets = targets.toArray(String[]::new);
+    for (String target : this.targets) {
+      Objects.requireNonNull(target, "target topic");
+      if (target.equals(warmUpTopic)) {
+        throw new IllegalArgumentException("The warm-up topic must differ from every target topic");
+      }
+    }
+    this.failuresByTopic = new AtomicLongArray(this.targets.length);
     this.partitioning = Objects.requireNonNull(partitioning, "partitioning");
     this.timestampMode = Objects.requireNonNull(timestampMode, "timestampMode");
     this.timingHeaders = timingHeaders;
@@ -119,12 +161,23 @@ public final class KafkaRecordSender implements RecordSender {
 
   @Override
   public void prepare() {
-    List<PartitionInfo> partitions = producer.partitionsFor(topic);
-    if (partitions == null || partitions.isEmpty()) {
-      throw new IllegalStateException("Topic " + topic + " has no partitions");
+    Map<String, Integer> counts = new HashMap<>();
+    int[] byTopic = new int[targets.length];
+    for (int i = 0; i < targets.length; i++) {
+      String target = targets[i];
+      Integer count = counts.get(target);
+      if (count == null) {
+        List<PartitionInfo> partitions = producer.partitionsFor(target);
+        if (partitions == null || partitions.isEmpty()) {
+          throw new IllegalStateException("Topic " + target + " has no partitions");
+        }
+        count = partitions.size();
+        counts.put(target, count);
+        log.info("Target topic {} has {} partitions", target, count);
+      }
+      byTopic[i] = count;
     }
-    partitionCount = partitions.size();
-    log.info("Target topic {} has {} partitions", topic, partitionCount);
+    partitionCounts = byTopic;
     warmUp();
     Instant now = Instant.now();
     nanoBase = System.nanoTime();
@@ -178,8 +231,22 @@ public final class KafkaRecordSender implements RecordSender {
 
   @Override
   public void send(ScenarioRecord record, long scheduledNanos, long sendNanos) {
+    int topicIndex = record.topicIndex();
+    if (topicIndex >= targets.length) {
+      recordFailure(
+          new IllegalStateException(
+              "Record refers to scenario topic "
+                  + topicIndex
+                  + " but only "
+                  + targets.length
+                  + " targets are configured"),
+          0);
+      return;
+    }
+    String topic = targets[topicIndex];
     Integer partition = null;
     if (partitioning == Partitioning.ORIGINAL) {
+      int partitionCount = partitionCounts[topicIndex];
       if (record.partition() >= partitionCount) {
         recordFailure(
             new IllegalStateException(
@@ -189,7 +256,8 @@ public final class KafkaRecordSender implements RecordSender {
                     + topic
                     + " ("
                     + partitionCount
-                    + " partitions)"));
+                    + " partitions)"),
+            topicIndex);
         return;
       }
       partition = record.partition();
@@ -206,12 +274,12 @@ public final class KafkaRecordSender implements RecordSender {
     Long timestamp = timestampMode == TimestampMode.ORIGINAL ? record.timestamp() : null;
     producer.send(
         new ProducerRecord<>(topic, partition, timestamp, record.key(), record.value(), headers),
-        (metadata, exception) -> onCompletion(exception, sendNanos));
+        (metadata, exception) -> onCompletion(exception, sendNanos, topicIndex));
   }
 
-  private void onCompletion(Exception exception, long sendNanos) {
+  private void onCompletion(Exception exception, long sendNanos, int topicIndex) {
     if (exception != null) {
-      recordFailure(exception);
+      recordFailure(exception, topicIndex);
     } else {
       ackListener.accept(System.nanoTime() - sendNanos);
     }
@@ -231,13 +299,17 @@ public final class KafkaRecordSender implements RecordSender {
         || exception instanceof InvalidTopicException;
   }
 
-  private void recordFailure(Exception exception) {
+  private void recordFailure(Exception exception, int topicIndex) {
     if (fatalError == null && isFatal(exception)) {
       fatalError = exception;
     }
+    failuresByTopic.incrementAndGet(Math.min(topicIndex, targets.length - 1));
     long n = failures.incrementAndGet();
     if (n <= MAX_LOGGED_FAILURES) {
-      log.error("Send to {} failed: {}", topic, exception.toString());
+      log.error(
+          "Send to {} failed: {}",
+          targets[Math.min(topicIndex, targets.length - 1)],
+          exception.toString());
     } else if (n == MAX_LOGGED_FAILURES + 1) {
       log.error("Further send failures are counted but not logged");
     }
@@ -251,6 +323,16 @@ public final class KafkaRecordSender implements RecordSender {
   @Override
   public long failures() {
     return failures.get();
+  }
+
+  @Override
+  public long failures(int topicIndex) {
+    return topicIndex < targets.length ? failuresByTopic.get(topicIndex) : 0;
+  }
+
+  @Override
+  public String target(int topicIndex) {
+    return topicIndex < targets.length ? targets[topicIndex] : null;
   }
 
   @Override

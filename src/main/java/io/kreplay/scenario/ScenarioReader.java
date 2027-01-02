@@ -7,9 +7,6 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.time.Instant;
-import java.util.Map;
-import java.util.TreeMap;
 import java.util.zip.GZIPInputStream;
 
 /** Reads a scenario file written by {@link ScenarioWriter}, one record at a time. */
@@ -18,6 +15,7 @@ public final class ScenarioReader implements Closeable {
 
   private final DataInputStream in;
   private final ScenarioHeader header;
+  private final int version;
   private long count;
   private boolean finished;
 
@@ -44,22 +42,8 @@ public final class ScenarioReader implements Closeable {
                 + " to "
                 + ScenarioFormat.VERSION);
       }
-      String source = in.readUTF();
-      String timestampType = in.readUTF();
-      Instant createdAt = Instant.ofEpochMilli(in.readLong());
-      Map<Integer, ScenarioHeader.OffsetRange> partitions = new TreeMap<>();
-      if (version >= 2) {
-        int count = in.readInt();
-        if (count < 0) {
-          throw new IOException("Corrupt scenario: negative partition count " + count);
-        }
-        for (int i = 0; i < count; i++) {
-          partitions.put(
-              in.readInt(),
-              new ScenarioHeader.OffsetRange(in.readLong(), in.readLong(), in.readLong()));
-        }
-      }
-      this.header = new ScenarioHeader(source, timestampType, createdAt, partitions);
+      this.version = version;
+      this.header = ScenarioFormat.readHeader(in, version);
     } catch (IOException | RuntimeException e) {
       raw.close();
       throw e;
@@ -68,6 +52,11 @@ public final class ScenarioReader implements Closeable {
 
   public ScenarioHeader header() {
     return header;
+  }
+
+  /** The file format version of this file. */
+  public int version() {
+    return version;
   }
 
   /**
@@ -88,7 +77,15 @@ public final class ScenarioReader implements Closeable {
       return null;
     }
     count++;
-    return ScenarioFormat.readRecord(in);
+    ScenarioRecord record = ScenarioFormat.readRecord(in, version);
+    if (record.topicIndex() >= header.topics().size()) {
+      throw new IOException(
+          "Corrupt scenario: record refers to topic "
+              + record.topicIndex()
+              + " but the header lists "
+              + header.topics().size());
+    }
+    return record;
   }
 
   @Override

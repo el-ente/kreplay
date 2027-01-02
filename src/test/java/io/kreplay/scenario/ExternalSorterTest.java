@@ -72,4 +72,54 @@ class ExternalSorterTest {
     }
     assertThat(out).extracting(r -> new String(r.key())).containsExactly("d", "b", "c", "a");
   }
+
+  @Test
+  void keepsTopicsThroughSpilledChunks() throws IOException {
+    Path tmp = Files.createDirectory(dir.resolve("spill-topics"));
+    java.util.Random random = new java.util.Random(7);
+    List<ScenarioRecord> input = new ArrayList<>();
+    for (int i = 0; i < 2_000; i++) {
+      input.add(
+          new ScenarioRecord(
+              random.nextInt(500),
+              random.nextInt(3),
+              i,
+              null,
+              ScenarioFileTest.bytes("v" + i),
+              List.of(),
+              random.nextInt(3)));
+    }
+    ScenarioHeader header =
+        new ScenarioHeader(
+            "a,b,c",
+            "CreateTime",
+            Instant.now(),
+            List.of(
+                new ScenarioHeader.Topic("a", "CreateTime", java.util.Map.of()),
+                new ScenarioHeader.Topic("b", "CreateTime", java.util.Map.of()),
+                new ScenarioHeader.Topic("c", "CreateTime", java.util.Map.of())));
+    Path output = dir.resolve("topics.krpl");
+    try (ExternalSorter sorter = new ExternalSorter(8 * 1024, tmp)) {
+      for (ScenarioRecord r : input) {
+        sorter.add(r);
+      }
+      assertThat(sorter.chunkCount()).isGreaterThan(1);
+      try (ScenarioWriter writer = new ScenarioWriter(output, header)) {
+        sorter.writeTo(writer);
+        writer.commit();
+      }
+    }
+    List<ScenarioRecord> sorted = new ArrayList<>(input);
+    sorted.sort(ScenarioRecord.REPLAY_ORDER);
+    try (ScenarioReader reader = new ScenarioReader(output)) {
+      List<ScenarioRecord> read = ScenarioFileTest.readAll(reader);
+      assertThat(read).isSortedAccordingTo(ScenarioRecord.REPLAY_ORDER);
+      assertThat(read)
+          .extracting(ScenarioRecord::offset)
+          .containsExactlyElementsOf(sorted.stream().map(ScenarioRecord::offset).toList());
+      assertThat(read)
+          .extracting(ScenarioRecord::topicIndex)
+          .containsExactlyElementsOf(sorted.stream().map(ScenarioRecord::topicIndex).toList());
+    }
+  }
 }
